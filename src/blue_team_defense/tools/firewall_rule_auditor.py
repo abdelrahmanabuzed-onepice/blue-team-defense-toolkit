@@ -10,9 +10,9 @@ from typing import Any, Dict, List, Optional
 def query_windows_firewall_rules() -> List[Dict[str, str]]:
     """Parse active Windows firewall rules using netsh advfirewall."""
     rules: List[Dict[str, str]] = []
-    cmd = "netsh advfirewall firewall show rule name=all"
+    cmd = ["netsh", "advfirewall", "firewall", "show", "rule", "name=all"]
     try:
-        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=12)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
         current_rule: Dict[str, str] = {}
         for line in proc.stdout.splitlines():
             line_strip = line.strip()

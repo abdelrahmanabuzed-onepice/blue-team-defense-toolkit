@@ -9,9 +9,14 @@ from typing import Any, Dict, List, Optional
 
 def query_windows_defender() -> Dict[str, Any]:
     """Query Windows Defender operational status using PowerShell Get-MpComputerStatus."""
-    cmd = "powershell -NoProfile -Command \"Get-MpComputerStatus | Select-Object -Property RealTimeProtectionEnabled, AntivirusEnabled, AntispywareEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled | ConvertTo-Json\""
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "Get-MpComputerStatus | Select-Object -Property RealTimeProtectionEnabled, AntivirusEnabled, AntispywareEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled | ConvertTo-Json",
+    ]
     try:
-        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=8)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
         if proc.returncode == 0 and proc.stdout.strip():
             import json
             data = json.loads(proc.stdout)
@@ -36,9 +41,9 @@ def query_windows_defender() -> Dict[str, Any]:
 
 def query_windows_firewall() -> Dict[str, Any]:
     """Query Windows Firewall profile state using netsh advfirewall."""
-    cmd = "netsh advfirewall show allprofiles state"
+    cmd = ["netsh", "advfirewall", "show", "allprofiles", "state"]
     try:
-        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=8)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
         output = proc.stdout
         is_on = "ON" in output
         return {
