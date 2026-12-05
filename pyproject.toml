@@ -26,3 +26,7 @@ blueteam-cli = "blue_team_defense.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
