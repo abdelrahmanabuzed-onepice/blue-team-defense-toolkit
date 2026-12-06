@@ -1,5 +1,9 @@
 # Blue Team Defense Toolkit
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Portfolio Hub](https://img.shields.io/badge/Portfolio-blue--team--defense--toolkit-0ea5e9)](https://abdelrahmanabuzed-onepice.github.io/#blue-team-defense-toolkit)
+
 A modular Python defensive engineering and endpoint security forensics suite designed for threat triage, integrity baseline monitoring, malware entropy analysis, and perimeter auditing.
 
 ## Architecture
@@ -85,7 +89,8 @@ Execute the unit test suite using pytest:
 pytest tests/
 ```
 
-## Author
+## Author & Bilingual Summary (نبذة عربية)
 
-Abdelrahman Abouzed  
-GitHub: [abdelrahmanabuzed-onepice](https://github.com/abdelrahmanabuzed-onepice)
+Abdelrahman Abouzed — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [Portfolio Hub (`#blue-team-defense-toolkit`)](https://abdelrahmanabuzed-onepice.github.io/#blue-team-defense-toolkit) • [BugHunter AI](https://github.com/abdelrahmanabuzed-onepice/bughunter-ai) • [Windows Forensics Toolkit](https://github.com/abdelrahmanabuzed-onepice/windows-forensics-toolkit).
+
+**بالعربية:** حزمة أدوات الفريق الأزرق والأمن الدفاعي لفحص جدار الحماية وWindows Defender وتطهير روابط التصيد وكشف الملفات الشاذة مع حماية الخصوصية (`[REDACTED-IP]`).

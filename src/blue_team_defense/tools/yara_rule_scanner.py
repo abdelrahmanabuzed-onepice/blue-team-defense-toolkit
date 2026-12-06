@@ -1,17 +1,42 @@
 """YARA-style byte and regex pattern scanner for file signature matching and malware triage."""
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
 import sys
 from typing import Any, Dict, List, Optional
 
+from blue_team_defense.tools._privacy import sanitize_ioc_text
+
 DEFAULT_SIGNATURES = [
+    {
+        "id": "SUSP_DEFENDER_SHADOW_TAMPER",
+        "name": "Defender or Shadow-Copy Tampering Command",
+        "type": "regex",
+        "pattern": r"(?i)\b(?:Set-MpPreference\s+.*-Disable(?:Realtime|Behavior|IOAV)Monitoring|vssadmin(?:\.exe)?\s+delete\s+shadows|wbadmin(?:\.exe)?\s+delete\s+catalog|bcdedit(?:\.exe)?\s+.*recoveryenabled\s+no)",
+        "severity": "CRITICAL",
+    },
     {
         "id": "SUSP_POWERSHELL_DOWNLOAD",
         "name": "PowerShell Web Download C2 Cradle",
         "type": "regex",
-        "pattern": r"(?i)(DownloadString|DownloadFile|IEX\s*\(New-Object\s*Net\.WebClient\))",
+        "pattern": r"(?i)(DownloadString|DownloadFile|Invoke-RestMethod|\bIEX\s*\(New-Object\s*Net\.WebClient\))",
+        "severity": "HIGH",
+    },
+    {
+        "id": "SUSP_LOLBIN_STAGER",
+        "name": "Windows LOLBin Staging or Persistence Command",
+        "type": "regex",
+        "pattern": r"(?i)\b(?:certutil(?:\.exe)?\s+.*-urlcache|mshta(?:\.exe)?\s+https?:|bitsadmin(?:\.exe)?\s+.*/transfer|reg(?:\.exe)?\s+add\s+[^\r\n]*\\(?:Run|RunOnce)\b)",
+        "severity": "HIGH",
+    },
+    {
+        "id": "SUSP_EXPOSED_API_SECRET",
+        "name": "Hardcoded Cloud or API Secret Token",
+        "type": "regex",
+        "pattern": r"\b(?:sk-(?:proj-|ant-)[A-Za-z0-9_-]{16,}|github_pat_[A-Za-z0-9_]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b",
         "severity": "HIGH",
     },
     {
@@ -29,6 +54,13 @@ DEFAULT_SIGNATURES = [
         "severity": "MEDIUM",
     },
     {
+        "id": "SUSP_LSASS_CREDENTIAL_DUMP",
+        "name": "LSASS or SAM Registry Credential Dumping Indicator",
+        "type": "regex",
+        "pattern": r"(?i)\b(?:procdump(?:\.exe)?\s+[^\r\n]*lsass|comsvcs\.dll[,\s]+MiniDump|sekurlsa::logonpasswords|mimikatz|reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b)",
+        "severity": "CRITICAL",
+    },
+    {
         "id": "MAGIC_WINDOWS_PE",
         "name": "Windows Portable Executable MZ Signature",
         "type": "bytes",
@@ -37,6 +69,18 @@ DEFAULT_SIGNATURES = [
     },
 ]
 
+_COMPILED_REGEX_CACHE: Dict[str, Optional[re.Pattern[str]]] = {}
+
+
+def _get_compiled_regex(pattern_text: str) -> Optional[re.Pattern[str]]:
+    """Compile and cache regex rule strings safely, skipping invalid patterns."""
+    if pattern_text not in _COMPILED_REGEX_CACHE:
+        try:
+            _COMPILED_REGEX_CACHE[pattern_text] = re.compile(pattern_text)
+        except re.error:
+            _COMPILED_REGEX_CACHE[pattern_text] = None
+    return _COMPILED_REGEX_CACHE[pattern_text]
+
 
 def scan_file_for_signatures(file_path: str, signatures: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Scan a single binary or text file for regex and byte patterns."""
@@ -44,7 +88,7 @@ def scan_file_for_signatures(file_path: str, signatures: List[Dict[str, Any]]) -
     try:
         with open(file_path, "rb") as f:
             raw_bytes = f.read(1048576)  # Read up to 1MB per file
-        text_content = raw_bytes.decode("latin-1", errors="replace")
+        text_content: Optional[str] = None
 
         for sig in signatures:
             sig_type = sig.get("type", "regex")
@@ -59,15 +103,19 @@ def scan_file_for_signatures(file_path: str, signatures: List[Dict[str, Any]]) -
                         "match_offset": idx,
                     })
             else:
-                regex_str = sig["pattern"]
-                match = re.search(regex_str, text_content)
+                if text_content is None:
+                    text_content = raw_bytes.decode("latin-1", errors="replace")
+                compiled = _get_compiled_regex(str(sig["pattern"]))
+                if compiled is None:
+                    continue
+                match = compiled.search(text_content)
                 if match:
                     hits.append({
                         "signature_id": sig["id"],
                         "name": sig["name"],
                         "severity": sig["severity"],
                         "match_offset": match.start(),
-                        "snippet": match.group(0)[:60],
+                        "snippet": sanitize_ioc_text(match.group(0)[:60]),
                     })
     except (OSError, PermissionError):
         pass
@@ -75,39 +123,72 @@ def scan_file_for_signatures(file_path: str, signatures: List[Dict[str, Any]]) -
     return hits
 
 
+def _is_reparse_or_symlink(path: str) -> bool:
+    if os.path.islink(path):
+        return True
+    try:
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        return bool(attrs & 0x400)
+    except OSError:
+        return False
+
+
 def execute_yara_rule_scanner(
     target_dir: str = ".",
     signatures: Optional[List[Dict[str, Any]]] = None,
     max_depth: int = 3,
+    include_info: bool = True,
 ) -> Dict[str, Any]:
-    """Scan directory tree against YARA-style byte and regex threat signatures."""
-    rules = signatures or DEFAULT_SIGNATURES
+    """Scan directory tree against YARA-style byte and regex threat signatures safely."""
+    base_rules = signatures or DEFAULT_SIGNATURES
+    rules = base_rules if include_info else [r for r in base_rules if r.get("severity") != "INFO"]
     abs_root = os.path.abspath(target_dir)
 
     total_scanned_files = 0
     matched_files: List[Dict[str, Any]] = []
+    severity_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
     root_depth = abs_root.rstrip(os.path.sep).count(os.path.sep)
 
-    for root, _, files in os.walk(abs_root):
+    for root, dirs, files in os.walk(abs_root, followlinks=False):
         curr_depth = root.count(os.path.sep) - root_depth
+        if curr_depth >= max_depth:
+            dirs[:] = []
+        else:
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if d not in (".git", "__pycache__", ".pytest_cache", "node_modules")
+                and not _is_reparse_or_symlink(os.path.join(root, d))
+            ]
         if curr_depth > max_depth:
             continue
 
-        for fname in files:
+        for fname in sorted(files):
             fpath = os.path.join(root, fname)
+            if _is_reparse_or_symlink(fpath):
+                continue
             total_scanned_files += 1
             findings = scan_file_for_signatures(fpath, rules)
             if findings:
+                for m in findings:
+                    sev = str(m.get("severity", "INFO")).upper()
+                    severity_counts[sev] = severity_counts.get(sev, 0) + 1
                 matched_files.append({
-                    "file_path": fpath,
+                    "file_path": sanitize_ioc_text(fpath),
                     "matches_count": len(findings),
                     "matches": findings,
                 })
 
+    highest_severity = next(
+        (sev for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO") if severity_counts.get(sev, 0) > 0),
+        "NONE",
+    )
+
     return {
         "status": "success",
-        "scan_directory": abs_root,
+        "scan_directory": sanitize_ioc_text(abs_root),
         "rules_active_count": len(rules),
+        "highest_severity": highest_severity,
+        "summary_by_severity": severity_counts,
         "total_scanned_files": total_scanned_files,
         "flagged_files_count": len(matched_files),
         "flagged_files": matched_files,
@@ -121,6 +202,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dir", "-d", default=".", help="Root directory path to scan (default: current directory)")
     parser.add_argument("--depth", type=int, default=3, help="Maximum subdirectory traversal depth (default: 3)")
+    parser.add_argument(
+        "--no-info",
+        dest="include_info",
+        action="store_false",
+        help="Suppress INFO-level noise such as MAGIC_WINDOWS_PE hits",
+    )
     return parser
 
 
@@ -132,6 +219,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         result = execute_yara_rule_scanner(
             target_dir=args.dir,
             max_depth=args.depth,
+            include_info=args.include_info,
         )
         print(f"Directory: {result['scan_directory']} | Rules Applied: {result['rules_active_count']}")
         print(f"Scanned Files: {result['total_scanned_files']} (Threat Flagged: {result['flagged_files_count']})")

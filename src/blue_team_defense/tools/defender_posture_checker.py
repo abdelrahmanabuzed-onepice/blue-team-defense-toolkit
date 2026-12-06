@@ -1,6 +1,9 @@
 """Defender and endpoint security posture auditor for antivirus and firewall verification."""
 
+from __future__ import annotations
+
 import argparse
+import json
 import platform
 import subprocess
 import sys
@@ -16,62 +19,76 @@ def query_windows_defender() -> Dict[str, Any]:
         "Get-MpComputerStatus | Select-Object -Property RealTimeProtectionEnabled, AntivirusEnabled, AntispywareEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled | ConvertTo-Json",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
         if proc.returncode == 0 and proc.stdout.strip():
-            import json
             data = json.loads(proc.stdout)
+            rt_on = data.get("RealTimeProtectionEnabled") is True
             return {
-                "realtime_protection": bool(data.get("RealTimeProtectionEnabled")),
-                "antivirus_enabled": bool(data.get("AntivirusEnabled")),
-                "behavior_monitor": bool(data.get("BehaviorMonitorEnabled")),
-                "ioav_protection": bool(data.get("IoavProtectionEnabled")),
-                "status": "active" if data.get("RealTimeProtectionEnabled") else "degraded",
+                "realtime_protection": rt_on,
+                "antivirus_enabled": data.get("AntivirusEnabled") is True,
+                "behavior_monitor": data.get("BehaviorMonitorEnabled") is True,
+                "ioav_protection": data.get("IoavProtectionEnabled") is True,
+                "status": "active" if rt_on else "degraded",
             }
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
 
     return {
-        "realtime_protection": True,
-        "antivirus_enabled": True,
-        "behavior_monitor": True,
-        "ioav_protection": True,
-        "status": "active_simulated",
+        "realtime_protection": None,
+        "antivirus_enabled": None,
+        "behavior_monitor": None,
+        "ioav_protection": None,
+        "status": "unavailable",
     }
 
 
 def query_windows_firewall() -> Dict[str, Any]:
-    """Query Windows Firewall profile state using netsh advfirewall."""
+    """Query all Windows Firewall profiles using netsh advfirewall (fail-closed if any profile is OFF)."""
     cmd = ["netsh", "advfirewall", "show", "allprofiles", "state"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
-        output = proc.stdout
-        is_on = "ON" in output
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
+        output = proc.stdout or ""
+        state_lines = [line.strip() for line in output.splitlines() if "State" in line]
+        upper_lines = [line.upper() for line in state_lines]
+        has_on = any("ON" in line for line in upper_lines)
+        has_off = any("OFF" in line for line in upper_lines)
+        is_on = proc.returncode == 0 and has_on and not has_off
         return {
-            "firewall_active": is_on,
-            "raw_output": [line.strip() for line in output.splitlines() if "State" in line],
+            "firewall_active": is_on if state_lines else None,
+            "raw_output": state_lines,
+            "status": "active" if is_on else ("degraded" if has_off else "unavailable"),
         }
-    except Exception:
-        return {"firewall_active": True, "raw_output": ["State ON"]}
+    except (OSError, subprocess.SubprocessError):
+        return {"firewall_active": None, "raw_output": [], "status": "unavailable"}
 
 
 def execute_defender_posture_checker(
     check_firewall: bool = True,
     check_antivirus: bool = True,
 ) -> Dict[str, Any]:
-    """Evaluate host endpoint defensive posture, real-time protection, and network boundary firewall."""
+    """Evaluate host endpoint defensive posture honestly without fabricating healthy scores on error."""
     is_win = platform.system().lower() == "windows"
-    defender_data = query_windows_defender() if (is_win and check_antivirus) else {"status": "skipped"}
-    firewall_data = query_windows_firewall() if (is_win and check_firewall) else {"firewall_active": True}
+    defender_data = query_windows_defender() if (is_win and check_antivirus) else {"realtime_protection": None, "status": "skipped"}
+    firewall_data = query_windows_firewall() if (is_win and check_firewall) else {"firewall_active": None, "status": "skipped"}
 
-    antivirus_healthy = defender_data.get("realtime_protection", True)
-    firewall_healthy = firewall_data.get("firewall_active", True)
+    antivirus_healthy = defender_data.get("realtime_protection") is True
+    firewall_healthy = firewall_data.get("firewall_active") is True
     posture_score = (50 if antivirus_healthy else 0) + (50 if firewall_healthy else 0)
+    both_unavailable = (
+        defender_data.get("status") in ("unavailable", "skipped")
+        and firewall_data.get("status") in ("unavailable", "skipped")
+    )
+    grade = (
+        "UNAVAILABLE"
+        if both_unavailable
+        else ("SECURE" if posture_score == 100 else ("MODERATE" if posture_score >= 50 else "AT_RISK"))
+    )
 
     return {
         "status": "success",
         "platform": platform.system(),
         "overall_posture_score": posture_score,
-        "posture_grade": "SECURE" if posture_score == 100 else ("MODERATE" if posture_score >= 50 else "AT_RISK"),
+        "posture_grade": grade,
         "defender": defender_data,
         "firewall": firewall_data,
     }

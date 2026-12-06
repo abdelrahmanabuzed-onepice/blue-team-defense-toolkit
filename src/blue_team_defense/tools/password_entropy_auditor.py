@@ -44,6 +44,8 @@ def calculate_password_bits_entropy(pwd: str) -> float:
 
 def generate_secure_password(length: int = 16) -> str:
     """Generate cryptographically secure high-entropy random password."""
+    if length < 4:
+        raise ValueError("Password length must be at least 4.")
     alphabet = string.ascii_letters + string.digits + "!@#$%^&*()-_=+"
     while True:
         pwd = "".join(secrets.choice(alphabet) for _ in range(length))

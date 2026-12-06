@@ -1,13 +1,49 @@
 """Memory dump and binary string extractor with pattern-based indicator filtering."""
 
+from __future__ import annotations
+
 import argparse
+import base64
+import binascii
 import os
 import re
 import sys
 from typing import Any, Dict, List, Optional
 
+from blue_team_defense.tools._privacy import redact_public_ips, sanitize_ioc_text
+
 ASCII_REGEX = re.compile(rb"[\x20-\x7E]{4,}")
 UNICODE_REGEX = re.compile(rb"(?:[\x20-\x7E]\x00){4,}")
+_PS_ENC_RE = re.compile(
+    r"(?i)(?:^|\s)-(?:e|en|enc|enco|encodedcommand)\s+[\"']?([A-Za-z0-9+/]{8,}={0,2})[\"']?"
+)
+_CARET_ESCAPE_RE = re.compile(r"\^([A-Za-z0-9_.:/\\-])")
+
+
+def _decode_ps_from_string(text: str) -> Optional[str]:
+    cleaned = _CARET_ESCAPE_RE.sub(r"\1", text or "")
+    m = _PS_ENC_RE.search(cleaned)
+    if not m:
+        return None
+    b64 = m.group(1)
+    padded = b64 + ("=" * ((4 - len(b64) % 4) % 4))
+    try:
+        raw = base64.b64decode(padded, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    decoded = ""
+    if len(raw) >= 2 and len(raw) % 2 == 0 and raw[1::2].count(0) >= max(1, len(raw) // 8):
+        try:
+            decoded = raw.decode("utf-16-le")
+        except UnicodeDecodeError:
+            decoded = ""
+    if not decoded:
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = raw.decode("utf-16-le", errors="replace")
+    printable = "".join(ch for ch in decoded if ch.isprintable() or ch in "\r\n\t").strip()
+    return printable or None
 
 
 def extract_raw_strings(data: bytes, min_length: int = 4) -> List[str]:
@@ -54,29 +90,38 @@ def execute_memory_dump_string_extractor(
         pat = re.compile(filter_regex, re.IGNORECASE)
         filtered_strings = [s for s in raw_strings if pat.search(s)]
 
-    # Categorize common IoCs
+    # Categorize and sanitize IoCs (never leak raw public IPs or secrets)
     urls: List[str] = []
     ips: List[str] = []
     executables: List[str] = []
+    decoded_ps_commands: List[str] = []
 
     for s in raw_strings:
         if s.startswith(("http://", "https://")):
-            urls.append(s)
+            urls.append(sanitize_ioc_text(s))
         elif re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$", s):
-            ips.append(s)
+            ips.append(redact_public_ips(s))
         elif s.lower().endswith((".exe", ".dll", ".sys", ".ps1", ".bat")):
-            executables.append(s)
+            executables.append(sanitize_ioc_text(s))
+        decoded = _decode_ps_from_string(s)
+        if decoded:
+            san_cmd = sanitize_ioc_text(decoded)
+            if san_cmd not in decoded_ps_commands:
+                decoded_ps_commands.append(san_cmd)
+
+    sanitized_samples = [sanitize_ioc_text(s) for s in filtered_strings[:max_results]]
 
     return {
         "status": "success",
-        "file_path": os.path.abspath(file_path),
+        "file_path": sanitize_ioc_text(os.path.abspath(file_path)),
         "total_extracted_strings": len(raw_strings),
         "filtered_count": len(filtered_strings),
-        "sample_strings": filtered_strings[:max_results],
+        "sample_strings": sanitized_samples,
         "indicators": {
-            "urls_found": list(set(urls))[:20],
-            "ips_found": list(set(ips))[:20],
-            "binaries_referenced": list(set(executables))[:20],
+            "urls_found": sorted(set(urls))[:20],
+            "ips_found": sorted(set(ips))[:20],
+            "binaries_referenced": sorted(set(executables))[:20],
+            "decoded_ps_commands": decoded_ps_commands[:20],
         },
     }
 

@@ -1,76 +1,282 @@
 """Phishing link defanger, URL sanitization tool, and malicious pattern detector."""
 
+from __future__ import annotations
+
 import argparse
+import logging
 import re
 import sys
 import urllib.parse
 from typing import Any, Dict, List, Optional
 
+from blue_team_defense.tools._privacy import (
+    is_public_ipv4,
+    is_valid_ipv4,
+    redact_public_ips,
+    sanitize_ioc_text,
+)
 
-def defang_url_string(url_str: str) -> str:
-    """Defang a URL to prevent accidental click-through execution."""
-    # Replace protocols
-    defanged = re.sub(r"^https://", "hxxps://", url_str, flags=re.IGNORECASE)
-    defanged = re.sub(r"^http://", "hxxp://", defanged, flags=re.IGNORECASE)
-    defanged = re.sub(r"^ftp://", "fxp://", defanged, flags=re.IGNORECASE)
-    # Defang dots in domain/host
-    parsed = urllib.parse.urlsplit(defanged)
-    if parsed.netloc:
-        defanged_netloc = parsed.netloc.replace(".", "[.]")
-        defanged = defanged.replace(parsed.netloc, defanged_netloc, 1)
+logger = logging.getLogger(__name__)
+
+_TRACKING_KEYS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "gclid",
+    "fbclid",
+    "msclkid",
+    "mc_eid",
+    "mc_cid",
+    "yclid",
+    "_hsenc",
+    "_hsmi",
+    "igshid",
+    "ref_src",
+    "si",
+    "vero_id",
+    "oly_enc_id",
+}
+
+_URL_SHORTENERS = {
+    "bit.ly",
+    "tinyurl.com",
+    "t.co",
+    "ow.ly",
+    "is.gd",
+    "rebrand.ly",
+    "cutt.ly",
+    "shorturl.at",
+    "rb.gy",
+}
+
+_HIGH_RISK_TLDS = {
+    "zip",
+    "mov",
+    "top",
+    "xyz",
+    "gq",
+    "tk",
+    "ml",
+    "cf",
+    "ga",
+    "click",
+    "work",
+    "support",
+}
+
+_REDIRECT_PARAM_KEYS = {
+    "redirect",
+    "redirect_url",
+    "next",
+    "url",
+    "return",
+    "returnurl",
+    "continue",
+    "dest",
+    "target",
+}
+
+_DANGEROUS_SCHEMES = {"javascript", "data", "vbscript", "ms-msdt", "ms-appinstaller", "search-ms"}
+
+_DEFANG_SCHEMES = {
+    "https": "hxxps",
+    "http": "hxxp",
+    "ftp": "fxp",
+    "ws": "wxs",
+    "wss": "wxss",
+}
+
+_SUSPICIOUS_HOST_KEYWORDS = (
+    "login",
+    "verify",
+    "secure",
+    "account",
+    "banking",
+    "update",
+    "signin",
+    "wallet",
+    "mfa",
+)
+
+
+def _rebuild_sanitized_netloc(
+    parsed: urllib.parse.SplitResult,
+    *,
+    defang_dots: bool,
+    redact_ips: bool,
+) -> str:
+    """Reconstruct authority cleanly with masked userinfo and IP/dot safety."""
+    host = parsed.hostname or ""
+    if not host:
+        netloc = parsed.netloc
+        if "@" in netloc:
+            _, _, host_part = netloc.rpartition("@")
+            netloc = f"[REDACTED-SECRET]@{host_part}"
+        if redact_ips:
+            netloc = redact_public_ips(netloc)
+        return netloc.replace(".", "[.]") if defang_dots else netloc
+
+    if ":" in host and not host.startswith("["):
+        host_repr = f"[{host}]"
+    elif redact_ips and is_public_ipv4(host):
+        host_repr = "[REDACTED-IP]"
+    elif defang_dots:
+        host_repr = host.replace(".", "[.]")
     else:
-        defanged = defanged.replace(".", "[.]")
-    return defanged
+        host_repr = host
 
-
-def strip_tracking_parameters(url_str: str) -> str:
-    """Strip marketing and telemetry tracking query parameters from URL."""
     try:
-        parsed = urllib.parse.urlsplit(url_str)
-        if not parsed.query:
-            return url_str
-        query_dict = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-        tracking_keys = {
-            "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
-            "gclid", "fbclid", "msclkid", "mc_eid", "yclid", "_hsenc", "_hsmi",
-        }
-        filtered = [(k, v) for k, v in query_dict if k.lower() not in tracking_keys]
-        new_query = urllib.parse.urlencode(filtered)
-        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
-    except Exception:
-        return url_str
+        port = parsed.port
+    except ValueError:
+        port = None
+
+    authority = f"{host_repr}:{port}" if port is not None else host_repr
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return f"[REDACTED-SECRET]@{authority}"
+    return authority
+
+
+def _strip_tracking_query(query: str, *, redact_ips: bool) -> str:
+    """Filter tracking query parameters while optionally redacting public IPv4 literals."""
+    if not query:
+        return query
+    query_dict = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    filtered = [(k, v) for k, v in query_dict if k.lower() not in _TRACKING_KEYS]
+    cleaned = urllib.parse.urlencode(filtered)
+    return redact_public_ips(cleaned) if (redact_ips and cleaned) else cleaned
+
+
+def defang_url_string(
+    url_str: str,
+    redact_ips: bool = True,
+    strip_tracking: bool = False,
+) -> str:
+    """Defang a URL to prevent accidental click-through execution and mask secrets/public IPs."""
+    stripped = url_str.strip()
+    scheme_match = re.match(r"^([a-z][a-z0-9+.-]*):", stripped, flags=re.IGNORECASE)
+    raw_scheme = scheme_match.group(1).lower() if scheme_match else ""
+
+    if raw_scheme in _DANGEROUS_SCHEMES:
+        rest = stripped[len(raw_scheme) + 1 :]
+        if redact_ips:
+            rest = sanitize_ioc_text(rest, redact_ips=True)
+        return f"[BLOCKED-SCHEME:{raw_scheme}]:{rest.replace('.', '[.]')}"
+
+    try:
+        parsed = urllib.parse.urlsplit(stripped)
+    except ValueError as exc:
+        logger.warning("URL parse failed during defang: %s", exc)
+        cleaned = sanitize_ioc_text(stripped, redact_ips=redact_ips)
+        return cleaned.replace(".", "[.]")
+
+    scheme_lower = parsed.scheme.lower()
+    out_scheme = _DEFANG_SCHEMES.get(scheme_lower, scheme_lower)
+    out_netloc = _rebuild_sanitized_netloc(parsed, defang_dots=True, redact_ips=redact_ips)
+    out_query = (
+        _strip_tracking_query(parsed.query, redact_ips=redact_ips)
+        if strip_tracking
+        else (redact_public_ips(parsed.query) if redact_ips else parsed.query)
+    )
+    out_path = redact_public_ips(parsed.path) if redact_ips else parsed.path
+
+    if out_scheme and (parsed.netloc or stripped.lower().startswith(f"{scheme_lower}://")):
+        rebuilt = f"{out_scheme}://{out_netloc}{out_path}"
+        if out_query:
+            rebuilt += f"?{out_query}"
+        if parsed.fragment:
+            rebuilt += f"#{parsed.fragment}"
+        return rebuilt
+
+    cleaned = sanitize_ioc_text(stripped, redact_ips=redact_ips)
+    return cleaned.replace(".", "[.]")
+
+
+def strip_tracking_parameters(url_str: str, redact_ips: bool = True) -> str:
+    """Strip marketing/telemetry query parameters and scrub URL userinfo/public IPs."""
+    try:
+        parsed = urllib.parse.urlsplit(url_str.strip())
+    except ValueError as exc:
+        logger.warning("Failed parsing URL during parameter stripping: %s", exc)
+        return sanitize_ioc_text(url_str, redact_ips=redact_ips)
+
+    if parsed.scheme.lower() in _DANGEROUS_SCHEMES:
+        return sanitize_ioc_text(url_str.strip(), redact_ips=redact_ips)
+
+    new_query = _strip_tracking_query(parsed.query, redact_ips=redact_ips)
+    safe_netloc = _rebuild_sanitized_netloc(parsed, defang_dots=False, redact_ips=redact_ips)
+    safe_path = redact_public_ips(parsed.path) if redact_ips else parsed.path
+    return urllib.parse.urlunsplit((parsed.scheme, safe_netloc, safe_path, new_query, parsed.fragment))
 
 
 def analyze_phishing_indicators(url_str: str) -> List[str]:
-    """Inspect URL attributes for common phishing signatures."""
+    """Inspect URL attributes for common and modern phishing signatures."""
     indicators: List[str] = []
-    url_lower = url_str.lower()
+    stripped = url_str.strip()
+    url_lower = stripped.lower()
 
-    # Check for credentials in URL (e.g. http://user:pass@domain)
-    if "@" in url_str.split("?")[0]:
+    scheme_match = re.match(r"^([a-z][a-z0-9+.-]*):", url_lower)
+    if scheme_match and scheme_match.group(1) in _DANGEROUS_SCHEMES:
+        indicators.append(f"Uses dangerous non-HTTP execution scheme ({scheme_match.group(1)}:)")
+        return indicators
+
+    try:
+        parsed = urllib.parse.urlsplit(stripped)
+    except ValueError as exc:
+        logger.warning("Malformed URL inspected as indicator: %s", exc)
+        indicators.append("Malformed URL structure unable to parse cleanly")
+        return indicators
+
+    if "@" in (parsed.netloc or ""):
         indicators.append("Contains userinfo embedded in authority component (@ symbol)")
 
-    # Check for punycode homograph attack
-    if "xn--" in url_lower:
+    host = (parsed.hostname or "").lower()
+    if "xn--" in host:
         indicators.append("Uses Punycode (potential IDN homograph attack)")
+    elif host and any(ord(ch) > 127 for ch in host):
+        indicators.append("Contains non-ASCII Unicode characters in hostname (IDN homograph risk)")
 
-    # Check for raw IP address as domain host
-    parsed = urllib.parse.urlsplit(url_str)
-    host = parsed.hostname or ""
-    parts = host.split(".")
-    if len(parts) == 4 and all(p.isdigit() for p in parts):
+    parts = [p for p in host.split(".") if p]
+    if is_valid_ipv4(host):
         indicators.append("Host is a raw numerical IP address rather than a domain name")
+    else:
+        if len(parts) > 4:
+            indicators.append("Excessive subdomain depth (potential domain obfuscation)")
+        if parts and parts[-1] in _HIGH_RISK_TLDS:
+            indicators.append(f"Uses high-risk or frequently abused TLD (.{parts[-1]})")
+        if host in _URL_SHORTENERS:
+            indicators.append(f"Uses URL shortener ({host}) hiding final destination")
 
-    # Excessive subdomains
-    if len(parts) > 4:
-        indicators.append("Excessive subdomain depth (potential domain obfuscation)")
-
-    # Suspicious brand keywords in path/subdomain
-    suspicious_keywords = ["login", "verify", "secure", "account", "banking", "update", "signin"]
-    if any(k in host for k in suspicious_keywords) and not any(k in parsed.path for k in suspicious_keywords):
+    if any(k in host for k in _SUSPICIOUS_HOST_KEYWORDS):
         indicators.append("Contains high-value security keywords in hostname")
 
+    if parsed.query:
+        for key, val in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+            val_low = val.strip().lower()
+            if key.lower() in _REDIRECT_PARAM_KEYS and (
+                val_low.startswith(("http://", "https://", "//", "javascript:", "data:", "vbscript:"))
+            ):
+                indicators.append(f"Contains open-redirect style target in '{key}' parameter")
+                break
+
     return indicators
+
+
+def _extract_urls_from_text(text_content: str) -> List[str]:
+    """Extract unique HTTP/FTP/dangerous-scheme URLs from raw text while stripping trailing punctuation."""
+    pattern = re.compile(
+        r"(?:https?|ftp|javascript|ms-msdt|search-ms|vbscript):[^\s<>\"']+",
+        flags=re.IGNORECASE,
+    )
+    seen = set()
+    urls: List[str] = []
+    for raw in pattern.findall(text_content):
+        cleaned = raw.rstrip(".,;:!?)]}>")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            urls.append(cleaned)
+    return urls
 
 
 def execute_phishing_link_defanger(
@@ -78,6 +284,7 @@ def execute_phishing_link_defanger(
     text_content: Optional[str] = None,
     defang: bool = True,
     strip_tracking: bool = True,
+    redact_ips: bool = True,
 ) -> Dict[str, Any]:
     """Sanitize and analyze URLs or textual content containing links."""
     urls_to_process: List[str] = []
@@ -86,8 +293,9 @@ def execute_phishing_link_defanger(
         urls_to_process.append(input_url.strip())
 
     if text_content:
-        found_urls = re.findall(r"https?://[^\s<>\"']+", text_content)
-        urls_to_process.extend(found_urls)
+        for u in _extract_urls_from_text(text_content):
+            if u not in urls_to_process:
+                urls_to_process.append(u)
 
     if not urls_to_process:
         urls_to_process = ["https://secure-login.verify-bank.com.fake/auth?utm_source=email&token=123"]
@@ -95,20 +303,39 @@ def execute_phishing_link_defanger(
     processed_records: List[Dict[str, Any]] = []
 
     for orig_url in urls_to_process:
-        sanitized = orig_url
-        if strip_tracking:
-            sanitized = strip_tracking_parameters(sanitized)
-
         indicators = analyze_phishing_indicators(orig_url)
+        risk_score = min(100, len(indicators) * 25)
+        if risk_score >= 75:
+            risk_level = "CRITICAL"
+        elif risk_score >= 50:
+            risk_level = "HIGH"
+        elif risk_score >= 25:
+            risk_level = "MEDIUM"
+        else:
+            risk_level = "LOW"
 
-        defanged_result = defang_url_string(sanitized) if defang else sanitized
+        if strip_tracking:
+            sanitized = strip_tracking_parameters(orig_url, redact_ips=redact_ips)
+        else:
+            sanitized = sanitize_ioc_text(orig_url, redact_ips=redact_ips)
+
+        defanged_result = (
+            defang_url_string(
+                orig_url,
+                redact_ips=redact_ips,
+                strip_tracking=strip_tracking,
+            )
+            if defang
+            else sanitized
+        )
 
         processed_records.append({
-            "original": orig_url,
+            "original": sanitize_ioc_text(orig_url, redact_ips=redact_ips),
             "sanitized": sanitized,
             "defanged": defanged_result,
             "phishing_indicators": indicators,
-            "risk_score": len(indicators) * 25,
+            "risk_score": risk_score,
+            "risk_level": risk_level,
             "is_suspicious": len(indicators) > 0,
         })
 
@@ -148,7 +375,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         print(f"Processed URLs: {result['processed_count']} (Flagged: {result['suspicious_count']})")
         for rec in result["records"]:
-            print(f"  - Defanged: {rec['defanged']}")
+            print(f"  - [{rec['risk_level']}] Defanged: {rec['defanged']}")
             if rec["phishing_indicators"]:
                 for ind in rec["phishing_indicators"]:
                     print(f"      [FLAG] {ind}")
