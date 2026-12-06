@@ -25,28 +25,32 @@ _BARE_IPV6_RE = re.compile(r"(?<![A-Za-z0-9:.])((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}://)([^/\s@?#]+@)")
 _BEARER_RE = re.compile(
     r"(?i)("
-    r"\b(?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token)\s+)?"
-    r"|\b(?:x-api-key|api-key)\s*:\s*"
-    r"|\b(?:bearer|token)\s+"
+    r"\b(?:proxy-)?authorization[\"']?\s*:\s*[\"']?(?:(?:bearer|basic|token)\s+)?"
+    r"|\b(?:x-goog-api-key|x-api-key|api-key)[\"']?\s*:\s*[\"']?"
+    r"|\bbearer\s+"
+    r"|\b(?:basic|token)\s+(?=(?-i:[A-Za-z0-9._\-~+/=]*(?:[\d_\-~+/=]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
     r")(?!\[REDACTED\b|(?:bearer|basic|token)\s+\[REDACTED\b)([^\s,;'\"]+)"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)(\b(?:x-api-key|x-goog-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|client_secret|password|passwd|pwd|token|secret)\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s,;'\"]+)"
+    r"(?i)((?:--|\b)(?:x-api-key|x-goog-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|pwd|token|secret)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s,;'\"]+)"
 )
 _TOKEN_RE = re.compile(
     r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
-    r"|gsk_[A-Za-z0-9]{16,}"
-    r"|pplx-[A-Za-z0-9]{16,}"
-    r"|nvapi-[A-Za-z0-9_-]{16,}"
-    r"|csk-[A-Za-z0-9]{16,}"
+    r"|gsk_[A-Za-z0-9_-]{12,}"
+    r"|pplx-[A-Za-z0-9_-]{12,}"
+    r"|nvapi-[A-Za-z0-9_-]{12,}"
+    r"|csk-[A-Za-z0-9_-]{12,}"
     r"|AQ\.[A-Za-z0-9_-]{20,}"
     r"|SG\.[A-Za-z0-9_-]{16,}"
-    r"|hf_[A-Za-z0-9]{16,}"
-    r"|gh[pousr]_[A-Za-z0-9]{16,}"
-    r"|github_pat_[A-Za-z0-9_]{16,}"
+    r"|hf_[A-Za-z0-9_-]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9_-]{12,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|AIza[0-9A-Za-z_-]{16,}"
     r"|AKIA[0-9A-Z]{16})\b"
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
 )
 _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!(?:Public|Default(?:\s+User)?|All Users|\[REDACTED-USER\])(?:[\\/]|$))([^\\/\r\n\"']+)",
@@ -118,13 +122,14 @@ def redact_public_ips(text: str) -> str:
 
 
 def scrub_url_credentials(text: str) -> str:
-    """Mask URL authority userinfo, Bearer auth, API tokens, key=secret pairs, and Windows user paths."""
+    """Mask URL authority userinfo, Bearer auth, API tokens, key=secret pairs, and user paths."""
     if not text:
         return text
     cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED-SECRET]@", text)
     cleaned = _BEARER_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = _SECRET_KV_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = _TOKEN_RE.sub("[REDACTED-SECRET]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
     return _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
 
 

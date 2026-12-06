@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import re
 import sys
@@ -10,6 +11,7 @@ import urllib.parse
 from typing import Any, Dict, List, Optional
 
 from blue_team_defense.tools._privacy import (
+    is_public_ip,
     is_public_ipv4,
     is_valid_ipv4,
     redact_public_ips,
@@ -119,7 +121,10 @@ def _rebuild_sanitized_netloc(
         return netloc.replace(".", "[.]") if defang_dots else netloc
 
     if ":" in host and not host.startswith("["):
-        host_repr = f"[{host}]"
+        if redact_ips and is_public_ip(host):
+            host_repr = "[REDACTED-IP]"
+        else:
+            host_repr = f"[{host}]"
     elif redact_ips and is_public_ipv4(host):
         host_repr = "[REDACTED-IP]"
     elif defang_dots:
@@ -180,13 +185,14 @@ def defang_url_string(
         else (redact_public_ips(parsed.query) if redact_ips else parsed.query)
     )
     out_path = redact_public_ips(parsed.path) if redact_ips else parsed.path
+    out_fragment = redact_public_ips(parsed.fragment) if redact_ips else parsed.fragment
 
     if out_scheme and (parsed.netloc or stripped.lower().startswith(f"{scheme_lower}://")):
         rebuilt = f"{out_scheme}://{out_netloc}{out_path}"
         if out_query:
             rebuilt += f"?{out_query}"
-        if parsed.fragment:
-            rebuilt += f"#{parsed.fragment}"
+        if out_fragment:
+            rebuilt += f"#{out_fragment}"
         return rebuilt
 
     cleaned = sanitize_ioc_text(stripped, redact_ips=redact_ips)
@@ -207,7 +213,8 @@ def strip_tracking_parameters(url_str: str, redact_ips: bool = True) -> str:
     new_query = _strip_tracking_query(parsed.query, redact_ips=redact_ips)
     safe_netloc = _rebuild_sanitized_netloc(parsed, defang_dots=False, redact_ips=redact_ips)
     safe_path = redact_public_ips(parsed.path) if redact_ips else parsed.path
-    return urllib.parse.urlunsplit((parsed.scheme, safe_netloc, safe_path, new_query, parsed.fragment))
+    safe_fragment = redact_public_ips(parsed.fragment) if redact_ips else parsed.fragment
+    return urllib.parse.urlunsplit((parsed.scheme, safe_netloc, safe_path, new_query, safe_fragment))
 
 
 def analyze_phishing_indicators(url_str: str) -> List[str]:
@@ -238,7 +245,14 @@ def analyze_phishing_indicators(url_str: str) -> List[str]:
         indicators.append("Contains non-ASCII Unicode characters in hostname (IDN homograph risk)")
 
     parts = [p for p in host.split(".") if p]
-    if is_valid_ipv4(host):
+    is_raw_ip = is_valid_ipv4(host)
+    if not is_raw_ip and host:
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            is_raw_ip = True
+        except ValueError:
+            is_raw_ip = False
+    if is_raw_ip:
         indicators.append("Host is a raw numerical IP address rather than a domain name")
     else:
         if len(parts) > 4:
@@ -272,7 +286,9 @@ def _extract_urls_from_text(text_content: str) -> List[str]:
     seen = set()
     urls: List[str] = []
     for raw in pattern.findall(text_content):
-        cleaned = raw.rstrip(".,;:!?)]}>")
+        cleaned = raw.rstrip(".,;:!?)}>")
+        while cleaned.endswith("]") and cleaned.count("]") > cleaned.count("["):
+            cleaned = cleaned[:-1].rstrip(".,;:!?)}>")
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             urls.append(cleaned)

@@ -16,18 +16,20 @@ def query_windows_defender() -> Dict[str, Any]:
         "powershell",
         "-NoProfile",
         "-Command",
-        "Get-MpComputerStatus | Select-Object -Property RealTimeProtectionEnabled, AntivirusEnabled, AntispywareEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled | ConvertTo-Json",
+        "Get-MpComputerStatus | Select-Object -Property RealTimeProtectionEnabled, AntivirusEnabled, AntispywareEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled, IsTamperProtected | ConvertTo-Json",
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
         if proc.returncode == 0 and proc.stdout.strip():
             data = json.loads(proc.stdout)
             rt_on = data.get("RealTimeProtectionEnabled") is True
+            tamper_val = data.get("IsTamperProtected")
             return {
                 "realtime_protection": rt_on,
                 "antivirus_enabled": data.get("AntivirusEnabled") is True,
                 "behavior_monitor": data.get("BehaviorMonitorEnabled") is True,
                 "ioav_protection": data.get("IoavProtectionEnabled") is True,
+                "tamper_protection": tamper_val is True if tamper_val is not None else None,
                 "status": "active" if rt_on else "degraded",
             }
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -62,6 +64,62 @@ def query_windows_firewall() -> Dict[str, Any]:
         return {"firewall_active": None, "raw_output": [], "status": "unavailable"}
 
 
+def evaluate_credential_guard_signals(
+    lsa_run_as_ppl: Optional[int],
+    wdigest_use_logon_credential: Optional[int],
+) -> Dict[str, Any]:
+    """Assess read-only Windows LSASS PPL and WDigest credential-cache exposure signals."""
+    ppl_hardened = lsa_run_as_ppl in (1, 2)
+    wdigest_safe = wdigest_use_logon_credential != 1 if wdigest_use_logon_credential is not None else None
+    advisories: List[str] = []
+    if lsa_run_as_ppl is not None and not ppl_hardened:
+        advisories.append("LSA RunAsPPL is disabled; configure RunAsPPL=1 to guard LSASS against user-mode credential dumping.")
+    if wdigest_use_logon_credential == 1:
+        advisories.append("WDigest UseLogonCredential=1 retains cleartext credentials in LSASS memory; set UseLogonCredential=0.")
+
+    if lsa_run_as_ppl is None and wdigest_use_logon_credential is None:
+        status = "unavailable"
+    elif ppl_hardened and wdigest_safe is not False:
+        status = "hardened"
+    else:
+        status = "advisory"
+
+    return {
+        "lsa_run_as_ppl": lsa_run_as_ppl,
+        "lsa_ppl_enabled": ppl_hardened if lsa_run_as_ppl is not None else None,
+        "wdigest_use_logon_credential": wdigest_use_logon_credential,
+        "wdigest_cleartext_disabled": wdigest_safe,
+        "advisories": advisories,
+        "status": status,
+    }
+
+
+def query_windows_credential_hardening() -> Dict[str, Any]:
+    """Read-only Windows query inspecting LSA RunAsPPL and WDigest UseLogonCredential registry values."""
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        (
+            "$lsa=(Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa' -Name RunAsPPL -ErrorAction SilentlyContinue).RunAsPPL; "
+            "$wd=(Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\WDigest' -Name UseLogonCredential -ErrorAction SilentlyContinue).UseLogonCredential; "
+            "@{RunAsPPL=$lsa; UseLogonCredential=$wd} | ConvertTo-Json"
+        ),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            raw_ppl = data.get("RunAsPPL")
+            raw_wd = data.get("UseLogonCredential")
+            ppl = int(raw_ppl) if isinstance(raw_ppl, (int, float)) and not isinstance(raw_ppl, bool) else None
+            wd = int(raw_wd) if isinstance(raw_wd, (int, float)) and not isinstance(raw_wd, bool) else None
+            return evaluate_credential_guard_signals(ppl, wd)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        pass
+    return evaluate_credential_guard_signals(None, None)
+
+
 def execute_defender_posture_checker(
     check_firewall: bool = True,
     check_antivirus: bool = True,
@@ -70,6 +128,11 @@ def execute_defender_posture_checker(
     is_win = platform.system().lower() == "windows"
     defender_data = query_windows_defender() if (is_win and check_antivirus) else {"realtime_protection": None, "status": "skipped"}
     firewall_data = query_windows_firewall() if (is_win and check_firewall) else {"firewall_active": None, "status": "skipped"}
+    credential_hardening = (
+        query_windows_credential_hardening()
+        if (is_win and check_antivirus)
+        else evaluate_credential_guard_signals(None, None)
+    )
 
     antivirus_healthy = defender_data.get("realtime_protection") is True
     firewall_healthy = firewall_data.get("firewall_active") is True
@@ -91,6 +154,7 @@ def execute_defender_posture_checker(
         "posture_grade": grade,
         "defender": defender_data,
         "firewall": firewall_data,
+        "credential_hardening": credential_hardening,
     }
 
 

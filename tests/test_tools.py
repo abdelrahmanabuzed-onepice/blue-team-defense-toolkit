@@ -359,3 +359,79 @@ def test_usb_honest_forensics_firewall_multitoken_and_yara_lsass_rules(tmp_path)
     assert safe_res["flagged_files_count"] == 0
 
 
+def test_privacy_prose_json_linux_home_ipv6_defang_and_credential_hardening(monkeypatch):
+    import json as json_mod
+    from types import SimpleNamespace
+    from blue_team_defense.tools import defender_posture_checker as dpc
+    from blue_team_defense.tools._privacy import sanitize_ioc_text
+
+    sample = (
+        "Token bucket ready; Basic docs ok; home=/home/abdelrahman/bin; "
+        "--password=\"qSec!\" {\"client_secret\": \"sec_12345\", \"Proxy-Authorization\": \"Basic dXNlcjpwYXNz\"} "
+        "x-goog-api-key: raw_goog_1 Authorization: raw_hdr_2 "
+        "ci=ghs_serviceToken1234 pat=github_pat_1234567890abcd hf=hf_abcdef123456"
+    )
+    once = sanitize_ioc_text(sample)
+    assert sanitize_ioc_text(once) == once
+    assert "Token bucket ready" in once
+    assert "Basic docs ok" in once
+    assert "/home/[REDACTED-USER]/bin" in once
+    assert "abdelrahman" not in once
+    assert "--password=\"[REDACTED-SECRET]\"" in once
+    assert "\"client_secret\": \"[REDACTED-SECRET]\"" in once
+    assert "\"Proxy-Authorization\": \"Basic [REDACTED-SECRET]\"" in once
+    for leaked in ("qSec!", "sec_12345", "dXNlcjpwYXNz", "raw_goog_1", "raw_hdr_2", "ghs_serviceToken1234", "github_pat_1234567890abcd", "hf_abcdef123456"):
+        assert leaked not in once
+
+    # IPv6 phishing URL redaction across authority, fragment, and text extraction
+    v6_res = execute_phishing_link_defanger(
+        text_content="Inspect https://[2001:db8::1]:8443/login?utm_source=x#203.0.113.9 and http://[::1]:8080/ok"
+    )
+    assert len(v6_res["records"]) == 2
+    pub_rec, lo_rec = v6_res["records"]
+    assert "2001:db8::1" not in pub_rec["defanged"]
+    assert "203.0.113.9" not in pub_rec["defanged"]
+    assert pub_rec["defanged"].count("[REDACTED-IP]") == 2
+    assert "utm_source" not in pub_rec["sanitized"]
+    assert any("numerical IP address" in ind for ind in pub_rec["phishing_indicators"])
+    assert "[::1]:8080" in lo_rec["defanged"]
+
+    # Windows LSASS RunAsPPL & WDigest credential-guard hardening posture signals
+    adv = dpc.evaluate_credential_guard_signals(0, 1)
+    assert adv["status"] == "advisory"
+    assert adv["lsa_ppl_enabled"] is False
+    assert adv["wdigest_cleartext_disabled"] is False
+    assert len(adv["advisories"]) == 2
+
+    hard = dpc.evaluate_credential_guard_signals(1, 0)
+    assert hard["status"] == "hardened"
+    assert hard["advisories"] == []
+
+    def fake_hardened(*args, **kwargs):
+        cmd_str = " ".join(args[0])
+        if "Get-MpComputerStatus" in cmd_str:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json_mod.dumps(
+                    {
+                        "RealTimeProtectionEnabled": True,
+                        "AntivirusEnabled": True,
+                        "BehaviorMonitorEnabled": True,
+                        "IoavProtectionEnabled": True,
+                        "IsTamperProtected": True,
+                    }
+                ),
+            )
+        if "RunAsPPL" in cmd_str:
+            return SimpleNamespace(returncode=0, stdout=json_mod.dumps({"RunAsPPL": 1, "UseLogonCredential": 0}))
+        return SimpleNamespace(returncode=0, stdout="Domain State ON\nPublic State ON\n")
+
+    monkeypatch.setattr(dpc.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(dpc.subprocess, "run", fake_hardened)
+    full_res = dpc.execute_defender_posture_checker()
+    assert full_res["overall_posture_score"] == 100
+    assert full_res["posture_grade"] == "SECURE"
+    assert full_res["defender"]["tamper_protection"] is True
+    assert full_res["credential_hardening"]["status"] == "hardened"
+
+
