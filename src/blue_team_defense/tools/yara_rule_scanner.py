@@ -22,14 +22,14 @@ DEFAULT_SIGNATURES = [
         "id": "SUSP_POWERSHELL_DOWNLOAD",
         "name": "PowerShell Web Download C2 Cradle",
         "type": "regex",
-        "pattern": r"(?i)(DownloadString|DownloadFile|Invoke-RestMethod|\bIEX\s*\(New-Object\s*Net\.WebClient\))",
+        "pattern": r"(?i)(DownloadString|DownloadFile|Invoke-RestMethod|FromBase64String|Reflection\.Assembly|\bIEX\s*\(New-Object\s*Net\.WebClient\))",
         "severity": "HIGH",
     },
     {
         "id": "SUSP_LOLBIN_STAGER",
         "name": "Windows LOLBin Staging or Persistence Command",
         "type": "regex",
-        "pattern": r"(?i)\b(?:certutil(?:\.exe)?\s+.*-urlcache|mshta(?:\.exe)?\s+https?:|bitsadmin(?:\.exe)?\s+.*/transfer|reg(?:\.exe)?\s+add\s+[^\r\n]*\\(?:Run|RunOnce)\b)",
+        "pattern": r"(?i)\b(?:certutil(?:\.exe)?\s+.*-urlcache|mshta(?:\.exe)?\s+https?:|bitsadmin(?:\.exe)?\s+.*/transfer|schtasks(?:\.exe)?\s+/create\b|rundll32(?:\.exe)?\s+[^\r\n]*javascript:|reg(?:\.exe)?\s+add\s+[^\r\n]*\\(?:Run|RunOnce)\b)",
         "severity": "HIGH",
     },
     {
@@ -37,10 +37,10 @@ DEFAULT_SIGNATURES = [
         "name": "Hardcoded Cloud or API Secret Token",
         "type": "regex",
         "pattern": (
-            r"\b(?:sk-(?:proj-|ant-|live-|test-)[A-Za-z0-9_-]{12,}"
+            r"\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
             r"|gsk_[A-Za-z0-9_-]{12,}|pplx-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}"
-            r"|csk-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9_-]{12,}|AQ\.[A-Za-z0-9_-]{16,}"
-            r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
+            r"|csk-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9_-]{12,}|AQ\.[A-Za-z0-9_-]{12,}"
+            r"|SG\.[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]{12,})?"
             r"|github_pat_[A-Za-z0-9_]{12,}|gh[pousr]_[A-Za-z0-9_-]{12,}"
             r"|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16})\b"
         ),
@@ -129,7 +129,7 @@ def scan_file_for_signatures(file_path: str, signatures: List[Dict[str, Any]]) -
                         "name": sig["name"],
                         "severity": sig["severity"],
                         "match_offset": match.start(),
-                        "snippet": sanitize_ioc_text(match.group(0)[:60]),
+                        "snippet": sanitize_ioc_text(match.group(0))[:60],
                     })
     except (OSError, PermissionError):
         pass
@@ -156,6 +156,7 @@ def execute_yara_rule_scanner(
     """Scan directory tree against YARA-style byte and regex threat signatures safely."""
     base_rules = signatures or DEFAULT_SIGNATURES
     rules = base_rules if include_info else [r for r in base_rules if r.get("severity") != "INFO"]
+    max_depth = max(0, int(max_depth))
     abs_root = os.path.abspath(target_dir)
 
     total_scanned_files = 0
@@ -243,7 +244,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"      [{m['severity']}] {m['name']} at offset {m['match_offset']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Signature scanner error: {exc}\n")
+        sys.stderr.write(f"Signature scanner error: {sanitize_ioc_text(str(exc))}\n")
         return 1
 
 

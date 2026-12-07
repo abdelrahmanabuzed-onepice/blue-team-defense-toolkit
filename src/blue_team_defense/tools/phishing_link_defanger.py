@@ -280,7 +280,7 @@ def analyze_phishing_indicators(url_str: str) -> List[str]:
 def _extract_urls_from_text(text_content: str) -> List[str]:
     """Extract unique HTTP/FTP/dangerous-scheme URLs from raw text while stripping trailing punctuation."""
     pattern = re.compile(
-        r"(?:https?|ftp|javascript|ms-msdt|search-ms|vbscript):[^\s<>\"']+",
+        r"(?:https?|ftp|javascript|data|vbscript|ms-msdt|ms-appinstaller|search-ms):[^\s<>\"']+",
         flags=re.IGNORECASE,
     )
     seen = set()
@@ -397,7 +397,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"      [FLAG] {ind}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Defanger error: {exc}\n")
+        sys.stderr.write(f"Defanger error: {sanitize_ioc_text(str(exc))}\n")
         return 1
 
 

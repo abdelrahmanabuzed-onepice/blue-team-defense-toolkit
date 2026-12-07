@@ -496,3 +496,89 @@ def test_nested_ps_decode_embedded_iocs_invalid_regex_privacy_and_yara_wmi_audit
     assert ids["SUSP_EXPOSED_API_SECRET"]["snippet"] == "[REDACTED-SECRET]"
 
 
+def test_cycle_235_privacy_boundaries_yara_defanger_entropy_and_baseline_hardening(tmp_path):
+    from blue_team_defense.tools._privacy import sanitize_ioc_text
+    from blue_team_defense.tools.file_entropy_triage import execute_file_entropy_triage
+    from blue_team_defense.tools.hash_integrity_baseline import execute_hash_integrity_baseline
+    from blue_team_defense.tools.phishing_link_defanger import execute_phishing_link_defanger
+    from blue_team_defense.tools.yara_rule_scanner import execute_yara_rule_scanner
+
+    # 1. Privacy regex hardening: bracket/semicolon stops, private_key, 12-char AQ/SG, <USER> preservation
+    raw = (
+        r"[--private-key priv_9911] auth=AQ.Abcdef123456 sg=SG.Abcdef123456 "
+        r"PATH=C:\Users\abdelrahman\bin;C:\Users\<USER>\ok;/home/abdelrahman/tools;/home/<USER>/ok"
+    )
+    cleaned = sanitize_ioc_text(raw)
+    assert sanitize_ioc_text(cleaned) == cleaned
+    for leaked in ("priv_9911", "AQ.Abcdef123456", "SG.Abcdef123456", "abdelrahman"):
+        assert leaked not in cleaned
+    assert r"[--private-key [REDACTED-SECRET]]" in cleaned
+    assert r"C:\Users\[REDACTED-USER]\bin;C:\Users\<USER>\ok" in cleaned
+    assert "/home/[REDACTED-USER]/tools;/home/<USER>/ok" in cleaned
+
+    # 2. YARA boundary secret scrub BEFORE [:60] slice + new LOLBin/PowerShell rules
+    payload_dir = tmp_path / "yara_v2"
+    payload_dir.mkdir()
+    straddling_secret = ("A" * 46) + " AQ.Abcdef123456"
+    custom_rule = [{"id": "STRADDLE_TEST", "name": "Straddle", "type": "regex", "pattern": r"A+\s+AQ\.[^\s]+", "severity": "HIGH"}]
+    (payload_dir / "straddle.txt").write_text(straddling_secret, encoding="utf-8")
+    straddle_res = execute_yara_rule_scanner(str(payload_dir), signatures=custom_rule)
+    snippet = straddle_res["flagged_files"][0]["matches"][0]["snippet"]
+    assert "AQ." not in snippet and "Abcdef" not in snippet
+    assert "[REDACT" in snippet
+
+    (payload_dir / "stager.ps1").write_text(
+        "[Reflection.Assembly]::Load([Convert]::FromBase64String('QQ==')); "
+        "schtasks /create /tn Updater /tr calc.exe; aq=AQ.Abcdef123456",
+        encoding="utf-8",
+    )
+    yara_res = execute_yara_rule_scanner(str(payload_dir), include_info=False)
+    sig_map = {
+        m["signature_id"]
+        for entry in yara_res["flagged_files"]
+        for m in entry["matches"]
+    }
+    assert {"SUSP_POWERSHELL_DOWNLOAD", "SUSP_LOLBIN_STAGER", "SUSP_EXPOSED_API_SECRET"} <= sig_map
+
+    # 3. Phishing extractor captures ms-appinstaller & data schemes from raw text
+    ext_res = execute_phishing_link_defanger(
+        text_content="Open ms-appinstaller:?source=https://evil.zip/app.msix or data:text/html;base64,PHNjcmlwdD4= safely."
+    )
+    assert ext_res["processed_count"] == 2
+    assert all(rec["is_suspicious"] for rec in ext_res["records"])
+    assert any("[BLOCKED-SCHEME:ms-appinstaller]" in rec["defanged"] for rec in ext_res["records"])
+    assert any("[BLOCKED-SCHEME:data]" in rec["defanged"] for rec in ext_res["records"])
+
+    # 4. File entropy validation & path redaction + hash baseline malformed JSON guard
+    bad_chunk = execute_file_entropy_triage("sample.bin", chunk_size=0)
+    assert bad_chunk["status"] == "error"
+    missing_ent = execute_file_entropy_triage(r"C:\Users\abdelrahman\missing_203.0.113.5.bin")
+    assert missing_ent["status"] == "error"
+    assert "abdelrahman" not in missing_ent["message"] and "203.0.113.5" not in missing_ent["message"]
+    assert "[REDACTED-IP].bin" in missing_ent["message"]
+    assert sanitize_ioc_text("oid=1.2.3.4.5 end.") == "oid=1.2.3.4.5 end."
+
+    user_sample = tmp_path / "sample_203.0.113.5.txt"
+    user_sample.write_text("clean telemetry sample " * 10, encoding="utf-8")
+    ok_ent = execute_file_entropy_triage(str(user_sample))
+    assert ok_ent["status"] == "success"
+    assert "203.0.113.5" not in ok_ent["file_path"]
+    assert "[REDACTED-IP].txt" in ok_ent["file_path"]
+    if os.name == "nt" and "\\users\\" in str(user_sample).lower():
+        assert "[REDACTED-USER]" in ok_ent["file_path"]
+
+    bad_manifest = tmp_path / "bad_manifest.json"
+    bad_manifest.write_text("{broken json", encoding="utf-8")
+    bad_verify = execute_hash_integrity_baseline(directory=str(payload_dir), baseline_file=str(bad_manifest), mode="verify")
+    assert bad_verify["status"] == "error"
+    not_dict_manifest = tmp_path / "list_manifest.json"
+    not_dict_manifest.write_text("[]", encoding="utf-8")
+    list_verify = execute_hash_integrity_baseline(directory=str(payload_dir), baseline_file=str(not_dict_manifest), mode="verify")
+    assert list_verify["status"] == "error"
+    created = execute_hash_integrity_baseline(directory=str(payload_dir), baseline_file=str(tmp_path / "b_203.0.113.5.json"), mode="create")
+    assert created["status"] == "success"
+    assert "[REDACTED-IP].json" in created["baseline_file"]
+    assert "203.0.113.5" not in created["baseline_file"]
+
+
+

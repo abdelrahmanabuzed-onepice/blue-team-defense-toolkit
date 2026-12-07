@@ -1,11 +1,15 @@
 """Hash integrity baseline manager and file tampering detection engine."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import os
 import sys
 from typing import Any, Dict, List, Optional
+
+from blue_team_defense.tools._privacy import sanitize_ioc_text
 
 
 def hash_file_sha256(path: str) -> Optional[str]:
@@ -20,14 +24,32 @@ def hash_file_sha256(path: str) -> Optional[str]:
         return None
 
 
+def _is_reparse_or_symlink(path: str) -> bool:
+    """Return True if path is a symlink or Windows reparse point/junction."""
+    if os.path.islink(path):
+        return True
+    try:
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        return bool(attrs & 0x400)
+    except OSError:
+        return False
+
+
 def generate_directory_manifest(root_dir: str) -> Dict[str, str]:
-    """Compute relative path SHA-256 mapping for all files under root directory."""
+    """Compute relative path SHA-256 mapping for regular files under root directory."""
     manifest: Dict[str, str] = {}
     abs_root = os.path.abspath(root_dir)
 
-    for root, _, files in os.walk(abs_root):
-        for fname in files:
+    for root, dirs, files in os.walk(abs_root, followlinks=False):
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if d not in (".git", "__pycache__", ".pytest_cache", "node_modules")
+            and not _is_reparse_or_symlink(os.path.join(root, d))
+        ]
+        for fname in sorted(files):
             fpath = os.path.join(root, fname)
+            if _is_reparse_or_symlink(fpath):
+                continue
             rel_path = os.path.relpath(fpath, abs_root)
             digest = hash_file_sha256(fpath)
             if digest:
@@ -45,11 +67,11 @@ def compare_manifests(baseline: Dict[str, str], current: Dict[str, str]) -> Dict
     return {
         "tampering_detected": len(modified) > 0 or len(added) > 0 or len(removed) > 0,
         "modified_count": len(modified),
-        "modified_files": modified,
+        "modified_files": [sanitize_ioc_text(p) for p in modified],
         "added_count": len(added),
-        "added_files": added,
+        "added_files": [sanitize_ioc_text(p) for p in added],
         "removed_count": len(removed),
-        "removed_files": removed,
+        "removed_files": [sanitize_ioc_text(p) for p in removed],
     }
 
 
@@ -64,13 +86,14 @@ def execute_hash_integrity_baseline(
 
     if mode == "create":
         manifest = generate_directory_manifest(target_dir)
+        os.makedirs(os.path.dirname(dest_baseline), exist_ok=True)
         with open(dest_baseline, "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
         return {
             "status": "success",
             "mode": "create",
-            "directory": target_dir,
-            "baseline_file": dest_baseline,
+            "directory": sanitize_ioc_text(target_dir),
+            "baseline_file": sanitize_ioc_text(dest_baseline),
             "total_files_hashed": len(manifest),
         }
 
@@ -79,11 +102,23 @@ def execute_hash_integrity_baseline(
         if not os.path.isfile(dest_baseline):
             return {
                 "status": "error",
-                "message": f"Baseline file not found: {dest_baseline}",
+                "message": sanitize_ioc_text(f"Baseline file not found: {dest_baseline}"),
             }
 
-        with open(dest_baseline, "r", encoding="utf-8") as f:
-            saved_manifest = json.load(f)
+        try:
+            with open(dest_baseline, "r", encoding="utf-8") as f:
+                saved_manifest = json.load(f)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            return {
+                "status": "error",
+                "message": sanitize_ioc_text(f"Invalid baseline manifest '{dest_baseline}': {exc}"),
+            }
+
+        if not isinstance(saved_manifest, dict):
+            return {
+                "status": "error",
+                "message": sanitize_ioc_text(f"Baseline manifest must be a JSON object: {dest_baseline}"),
+            }
 
         current_manifest = generate_directory_manifest(target_dir)
         # Exclude the baseline file itself from comparison if inside target dir
@@ -96,8 +131,8 @@ def execute_hash_integrity_baseline(
         return {
             "status": "success",
             "mode": "verify",
-            "directory": target_dir,
-            "baseline_file": dest_baseline,
+            "directory": sanitize_ioc_text(target_dir),
+            "baseline_file": sanitize_ioc_text(dest_baseline),
             "baseline_files_count": len(saved_manifest),
             "current_files_count": len(current_manifest),
             **diff,
@@ -144,7 +179,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Modified: {result['modified_count']} | Added: {result['added_count']} | Removed: {result['removed_count']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Integrity baseline error: {exc}\n")
+        sys.stderr.write(f"Integrity baseline error: {sanitize_ioc_text(str(exc))}\n")
         return 1
 
 

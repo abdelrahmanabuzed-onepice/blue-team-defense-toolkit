@@ -1,11 +1,15 @@
 """File entropy triage tool for detecting packed, compressed, or encrypted payloads."""
 
+from __future__ import annotations
+
 import argparse
 import collections
 import math
 import os
 import sys
 from typing import Any, Dict, List, Optional
+
+from blue_team_defense.tools._privacy import sanitize_ioc_text
 
 
 def calculate_shannon_entropy(data: bytes) -> float:
@@ -30,10 +34,15 @@ def execute_file_entropy_triage(
     threshold: float = 7.2,
 ) -> Dict[str, Any]:
     """Analyze file entropy in sequential chunks to detect packing or encryption."""
+    if chunk_size <= 0:
+        return {
+            "status": "error",
+            "message": f"Invalid chunk_size ({chunk_size}): must be a positive integer.",
+        }
     if not os.path.isfile(file_path):
         return {
             "status": "error",
-            "message": f"Target file not found: {file_path}",
+            "message": sanitize_ioc_text(f"Target file not found: {file_path}"),
         }
 
     file_size = os.path.getsize(file_path)
@@ -69,7 +78,7 @@ def execute_file_entropy_triage(
 
     return {
         "status": "success",
-        "file_path": os.path.abspath(file_path),
+        "file_path": sanitize_ioc_text(os.path.abspath(file_path)),
         "file_size_bytes": file_size,
         "overall_entropy": overall_entropy,
         "classification": classification,
@@ -112,7 +121,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"High Entropy Chunks: {result['high_entropy_chunks_count']}/{result['total_chunks']} ({result['high_entropy_ratio'] * 100}%)")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Entropy triage error: {exc}\n")
+        sys.stderr.write(f"Entropy triage error: {sanitize_ioc_text(str(exc))}\n")
         return 1
 
 
