@@ -36,7 +36,14 @@ DEFAULT_SIGNATURES = [
         "id": "SUSP_EXPOSED_API_SECRET",
         "name": "Hardcoded Cloud or API Secret Token",
         "type": "regex",
-        "pattern": r"\b(?:sk-(?:proj-|ant-)[A-Za-z0-9_-]{16,}|github_pat_[A-Za-z0-9_]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b",
+        "pattern": (
+            r"\b(?:sk-(?:proj-|ant-|live-|test-)[A-Za-z0-9_-]{12,}"
+            r"|gsk_[A-Za-z0-9_-]{12,}|pplx-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}"
+            r"|csk-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9_-]{12,}|AQ\.[A-Za-z0-9_-]{16,}"
+            r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
+            r"|github_pat_[A-Za-z0-9_]{12,}|gh[pousr]_[A-Za-z0-9_-]{12,}"
+            r"|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16})\b"
+        ),
         "severity": "HIGH",
     },
     {
@@ -57,8 +64,15 @@ DEFAULT_SIGNATURES = [
         "id": "SUSP_LSASS_CREDENTIAL_DUMP",
         "name": "LSASS or SAM Registry Credential Dumping Indicator",
         "type": "regex",
-        "pattern": r"(?i)\b(?:procdump(?:\.exe)?\s+[^\r\n]*lsass|comsvcs\.dll[,\s]+MiniDump|sekurlsa::logonpasswords|mimikatz|reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b)",
+        "pattern": r"(?i)\b(?:procdump(?:\.exe)?\s+[^\r\n]*lsass|comsvcs\.dll[,\s]+MiniDump|sekurlsa::logonpasswords|mimikatz|ntdsutil(?:\.exe)?\s+[^\r\n]*ifm|reg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b)",
         "severity": "CRITICAL",
+    },
+    {
+        "id": "SUSP_WMI_AUDIT_TAMPER",
+        "name": "WMI Persistence, Event Log Clearing, or Firewall/AMSI Tampering",
+        "type": "regex",
+        "pattern": r"(?i)(?:CommandLineEventConsumer|FilterToConsumerBinding|\bwevtutil(?:\.exe)?\s+cl\b|\bClear-EventLog\b|\bnetsh(?:\.exe)?\s+advfirewall\s+[^\r\n]*state\s+off\b|\b(?:AmsiScanBuffer|EtwEventWrite)\b)",
+        "severity": "HIGH",
     },
     {
         "id": "MAGIC_WINDOWS_PE",

@@ -10,7 +10,7 @@ import re
 import sys
 from typing import Any, Dict, List, Optional
 
-from blue_team_defense.tools._privacy import redact_public_ips, sanitize_ioc_text
+from blue_team_defense.tools._privacy import is_valid_ipv4, redact_public_ips, sanitize_ioc_text
 
 ASCII_REGEX = re.compile(rb"[\x20-\x7E]{4,}")
 UNICODE_REGEX = re.compile(rb"(?:[\x20-\x7E]\x00){4,}")
@@ -18,9 +18,17 @@ _PS_ENC_RE = re.compile(
     r"(?i)(?:^|\s)-(?:e|en|enc|enco|encodedcommand)\s+[\"']?([A-Za-z0-9+/]{8,}={0,2})[\"']?"
 )
 _CARET_ESCAPE_RE = re.compile(r"\^([A-Za-z0-9_.:/\\-])")
+_EMBEDDED_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_EMBEDDED_IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+_THREAT_STRING_RE = re.compile(
+    r"(?i)\b(?:lsass(?:\.exe)?|procdump(?:\.exe)?|comsvcs\.dll|minidump|sekurlsa|mimikatz|"
+    r"vssadmin(?:\.exe)?|ntdsutil(?:\.exe)?|wevtutil(?:\.exe)?|clear-eventlog|"
+    r"commandlineeventconsumer|filtertoconsumerbinding|amsiscanbuffer|etweventwrite|"
+    r"downloadstring|invoke-expression|\biex\s*\()"
+)
 
 
-def _decode_ps_from_string(text: str) -> Optional[str]:
+def _decode_single_ps_stage(text: str) -> Optional[str]:
     cleaned = _CARET_ESCAPE_RE.sub(r"\1", text or "")
     m = _PS_ENC_RE.search(cleaned)
     if not m:
@@ -44,6 +52,20 @@ def _decode_ps_from_string(text: str) -> Optional[str]:
             decoded = raw.decode("utf-16-le", errors="replace")
     printable = "".join(ch for ch in decoded if ch.isprintable() or ch in "\r\n\t").strip()
     return printable or None
+
+
+def _decode_ps_from_string(text: str, max_depth: int = 3) -> Optional[str]:
+    stages: List[str] = []
+    current = text or ""
+    for _ in range(max_depth):
+        decoded = _decode_single_ps_stage(current)
+        if not decoded or decoded in stages:
+            break
+        stages.append(decoded)
+        current = decoded
+    if not stages:
+        return None
+    return stages[0] if len(stages) == 1 else " | ".join(stages)
 
 
 def extract_raw_strings(data: bytes, min_length: int = 4) -> List[str]:
@@ -77,7 +99,7 @@ def execute_memory_dump_string_extractor(
     if not os.path.isfile(file_path):
         return {
             "status": "error",
-            "message": f"Target binary file not found: {file_path}",
+            "message": sanitize_ioc_text(f"Target binary file not found: {file_path}"),
         }
 
     with open(file_path, "rb") as f:
@@ -87,7 +109,13 @@ def execute_memory_dump_string_extractor(
 
     filtered_strings = raw_strings
     if filter_regex:
-        pat = re.compile(filter_regex, re.IGNORECASE)
+        try:
+            pat = re.compile(filter_regex, re.IGNORECASE)
+        except re.error as exc:
+            return {
+                "status": "error",
+                "message": sanitize_ioc_text(f"Invalid filter regex: {exc}"),
+            }
         filtered_strings = [s for s in raw_strings if pat.search(s)]
 
     # Categorize and sanitize IoCs (never leak raw public IPs or secrets)
@@ -95,19 +123,31 @@ def execute_memory_dump_string_extractor(
     ips: List[str] = []
     executables: List[str] = []
     decoded_ps_commands: List[str] = []
+    suspicious_indicators: List[str] = []
+
+    def _collect_text_iocs(text: str) -> None:
+        for raw_url in _EMBEDDED_URL_RE.findall(text):
+            cleaned_url = raw_url.rstrip("),.;:")
+            if cleaned_url:
+                urls.append(sanitize_ioc_text(cleaned_url))
+        for raw_ip in _EMBEDDED_IPV4_RE.findall(text):
+            if is_valid_ipv4(raw_ip):
+                ips.append(redact_public_ips(raw_ip))
+        if _THREAT_STRING_RE.search(text):
+            san_ind = sanitize_ioc_text(text)
+            if san_ind not in suspicious_indicators:
+                suspicious_indicators.append(san_ind)
 
     for s in raw_strings:
-        if s.startswith(("http://", "https://")):
-            urls.append(sanitize_ioc_text(s))
-        elif re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$", s):
-            ips.append(redact_public_ips(s))
-        elif s.lower().endswith((".exe", ".dll", ".sys", ".ps1", ".bat")):
+        _collect_text_iocs(s)
+        if s.lower().endswith((".exe", ".dll", ".sys", ".ps1", ".bat")):
             executables.append(sanitize_ioc_text(s))
         decoded = _decode_ps_from_string(s)
         if decoded:
             san_cmd = sanitize_ioc_text(decoded)
             if san_cmd not in decoded_ps_commands:
                 decoded_ps_commands.append(san_cmd)
+            _collect_text_iocs(decoded)
 
     sanitized_samples = [sanitize_ioc_text(s) for s in filtered_strings[:max_results]]
 
@@ -122,6 +162,7 @@ def execute_memory_dump_string_extractor(
             "ips_found": sorted(set(ips))[:20],
             "binaries_referenced": sorted(set(executables))[:20],
             "decoded_ps_commands": decoded_ps_commands[:20],
+            "suspicious_indicators": suspicious_indicators[:20],
         },
     }
 

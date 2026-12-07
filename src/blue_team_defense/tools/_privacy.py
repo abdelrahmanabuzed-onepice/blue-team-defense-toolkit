@@ -32,16 +32,19 @@ _BEARER_RE = re.compile(
     r")(?!\[REDACTED\b|(?:bearer|basic|token)\s+\[REDACTED\b)([^\s,;'\"]+)"
 )
 _SECRET_KV_RE = re.compile(
-    r"(?i)((?:--|\b)(?:x-api-key|x-goog-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|pwd|token|secret)[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\b)([^\s,;'\"]+)"
+    r"(?i)("
+    r"--(?:x[-_]api[-_]key|x[-_]goog[-_]api[-_]key|api[-_]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd|pwd|token|secret)\s*(?:=|\s+)\s*[\"']?"
+    r"|\b(?:x[-_]api[-_]key|x[-_]goog[-_]api[-_]key|api[-_]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd|pwd|token|secret)[\"']?\s*[:=]\s*[\"']?"
+    r")(?!\[REDACTED\b)([^\s,;'\"]+)"
 )
 _TOKEN_RE = re.compile(
-    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}"
     r"|gsk_[A-Za-z0-9_-]{12,}"
     r"|pplx-[A-Za-z0-9_-]{12,}"
     r"|nvapi-[A-Za-z0-9_-]{12,}"
     r"|csk-[A-Za-z0-9_-]{12,}"
-    r"|AQ\.[A-Za-z0-9_-]{20,}"
-    r"|SG\.[A-Za-z0-9_-]{16,}"
+    r"|AQ\.[A-Za-z0-9_-]{16,}"
+    r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
     r"|hf_[A-Za-z0-9_-]{12,}"
     r"|gh[pousr]_[A-Za-z0-9_-]{12,}"
     r"|github_pat_[A-Za-z0-9_]{12,}"
