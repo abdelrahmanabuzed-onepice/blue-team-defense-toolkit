@@ -9,30 +9,37 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-from blue_team_defense.tools._privacy import sanitize_ioc_text
+from blue_team_defense.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    read_safe_text_file,
+    sanitize_ioc_text,
+    verify_open_regular_handle,
+    verify_regular_file_lstat,
+)
 
 
 def hash_file_sha256(path: str) -> Optional[str]:
-    """Calculate SHA-256 digest of a file."""
+    """Calculate SHA-256 digest of a regular, non-symlink file."""
+    if _is_reparse_or_symlink(path) or has_symlink_or_reparse_ancestor(path):
+        return None
     hasher = hashlib.sha256()
     try:
+        pre_stat = verify_regular_file_lstat(path)
         with open(path, "rb") as f:
+            verify_open_regular_handle(path, f, pre_stat)
             while chunk := f.read(65536):
                 hasher.update(chunk)
         return hasher.hexdigest()
-    except (OSError, PermissionError):
+    except (OSError, PermissionError, ValueError):
         return None
 
 
 def _is_reparse_or_symlink(path: str) -> bool:
-    """Return True if path is a symlink or Windows reparse point/junction."""
-    if os.path.islink(path):
-        return True
-    try:
-        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
-        return bool(attrs & 0x400)
-    except OSError:
-        return False
+    """Return True if path is a symlink or NTFS junction/reparse link."""
+    return is_symlink_or_reparse(path)
 
 
 def generate_directory_manifest(root_dir: str) -> Dict[str, str]:
@@ -81,14 +88,33 @@ def execute_hash_integrity_baseline(
     mode: str = "create",
 ) -> Dict[str, Any]:
     """Create directory integrity hash manifest or compare against existing baseline."""
+    if has_control_chars(directory) or (baseline_file is not None and has_control_chars(baseline_file)):
+        return {
+            "status": "error",
+            "message": "Directory and baseline paths must be clean strings without control characters.",
+        }
     target_dir = os.path.abspath(directory)
+    if _is_reparse_or_symlink(target_dir) or has_symlink_or_reparse_ancestor(target_dir):
+        return {
+            "status": "error",
+            "message": sanitize_ioc_text(f"Refusing symlink/reparse target directory: {target_dir}"),
+        }
+    if not os.path.isdir(target_dir):
+        return {
+            "status": "error",
+            "message": sanitize_ioc_text(f"Target directory not found: {target_dir}"),
+        }
     dest_baseline = os.path.abspath(baseline_file or os.path.join(target_dir, "integrity_manifest.json"))
+
+    if _is_reparse_or_symlink(dest_baseline) or has_symlink_or_reparse_ancestor(dest_baseline):
+        return {
+            "status": "error",
+            "message": sanitize_ioc_text(f"Refusing symlink/reparse baseline path: {dest_baseline}"),
+        }
 
     if mode == "create":
         manifest = generate_directory_manifest(target_dir)
-        os.makedirs(os.path.dirname(dest_baseline), exist_ok=True)
-        with open(dest_baseline, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+        atomic_write_text(dest_baseline, json.dumps(manifest, indent=2))
         return {
             "status": "success",
             "mode": "create",
@@ -106,8 +132,12 @@ def execute_hash_integrity_baseline(
             }
 
         try:
-            with open(dest_baseline, "r", encoding="utf-8") as f:
-                saved_manifest = json.load(f)
+            raw_json = read_safe_text_file(
+                dest_baseline,
+                max_bytes=32 * 1024 * 1024,
+                encoding="utf-8-sig",
+            )
+            saved_manifest = json.loads(raw_json)
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             return {
                 "status": "error",

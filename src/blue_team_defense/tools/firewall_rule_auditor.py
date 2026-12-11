@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import platform
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from blue_team_defense.tools._privacy import redact_public_ips, sanitize_ioc_text
+from blue_team_defense.tools._privacy import is_public_ip, redact_public_ips, sanitize_ioc_text
 
 logger = logging.getLogger(__name__)
 
@@ -21,8 +22,11 @@ HIGH_RISK_PORTS: Dict[int, str] = {
     137: "NetBIOS-NS",
     138: "NetBIOS-DGM",
     139: "NetBIOS-SSN",
+    161: "SNMP",
     445: "SMB",
     1433: "MSSQL",
+    2049: "NFS",
+    2375: "Docker-API",
     3306: "MySQL",
     3389: "RDP",
     5432: "PostgreSQL",
@@ -30,6 +34,8 @@ HIGH_RISK_PORTS: Dict[int, str] = {
     5985: "WinRM-HTTP",
     5986: "WinRM-HTTPS",
     6379: "Redis",
+    9200: "Elasticsearch",
+    11211: "Memcached",
     27017: "MongoDB",
 }
 
@@ -75,7 +81,7 @@ def query_windows_firewall_rules() -> List[Dict[str, str]]:
             timeout=12,
         )
         if proc.returncode != 0:
-            logger.warning("netsh exited with status %s: %s", proc.returncode, proc.stderr.strip())
+            logger.warning("netsh exited with status %s: %s", proc.returncode, sanitize_ioc_text(proc.stderr.strip()))
             return rules
 
         current_rule: Dict[str, str] = {}
@@ -92,7 +98,7 @@ def query_windows_firewall_rules() -> List[Dict[str, str]]:
         if current_rule.get("Rule Name"):
             rules.append(current_rule)
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("Unable to query Windows Firewall rules via netsh: %s", exc)
+        logger.warning("Unable to query Windows Firewall rules via netsh: %s", sanitize_ioc_text(str(exc)))
 
     return rules
 
@@ -107,14 +113,30 @@ def _classify_rule(
     remote_tokens = {tok.strip().lower() for tok in rule.get("RemoteIP", "").split(",") if tok.strip()}
 
     reasons: List[str] = []
-    any_port = bool(port_tokens & {"any", "*"})
-    any_remote = bool(remote_tokens & {"any", "*", "0.0.0.0/0", "::/0", "0.0.0.0-255.255.255.255"})
+    any_port = bool(port_tokens & {"any", "*", "0-65535", "1-65535"})
+    any_remote = bool(remote_tokens & {"any", "*", "0.0.0.0/0", "0.0.0.0/0.0.0.0", "::/0", "0.0.0.0-255.255.255.255", "internet"})
+    broad_remote_cidrs: List[str] = []
+    for tok in remote_tokens:
+        if "/" in tok:
+            try:
+                net = ipaddress.ip_network(tok, strict=False)
+            except ValueError:
+                continue
+            if net.prefixlen == 0:
+                any_remote = True
+            elif is_public_ip(str(net.network_address)) and (
+                (isinstance(net, ipaddress.IPv4Network) and net.prefixlen <= 15)
+                or (isinstance(net, ipaddress.IPv6Network) and net.prefixlen <= 31)
+            ):
+                broad_remote_cidrs.append(f"/{net.prefixlen}")
     risky_ports = _extract_high_risk_ports(local_port_raw)
 
     if flag_any_port and any_port:
         reasons.append("Allows ingress on ANY port")
     if any_remote:
         reasons.append("Allows traffic from ANY remote IP address")
+    elif broad_remote_cidrs:
+        reasons.append(f"Allows overly broad remote CIDR scope ({', '.join(sorted(set(broad_remote_cidrs)))})")
     if risky_ports:
         labels = ", ".join(f"{p}/{HIGH_RISK_PORTS[p]}" for p in risky_ports)
         reasons.append(f"Exposes sensitive administrative/service port(s): {labels}")
@@ -137,17 +159,55 @@ def execute_firewall_rule_auditor(
     filter_direction: str = "inbound",
     flag_any_port: bool = True,
     rules_override: Optional[List[Dict[str, str]]] = None,
+    include_sample_fallback: bool = False,
 ) -> Dict[str, Any]:
-    """Audit host firewall rules, isolating overly permissive and high-risk port entries."""
-    is_win = platform.system().lower() == "windows"
+    """Audit host firewall rules without fabricating CRITICAL findings on non-Windows hosts."""
+    system_name = platform.system()
+    is_win = system_name.lower() == "windows"
+    is_sample_data = False
+    reason: Optional[str] = None
+
     if rules_override is not None:
         raw_rules = rules_override
         rule_source = "custom_input"
-    else:
-        raw_rules = query_windows_firewall_rules() if is_win else []
-        rule_source = "live_netsh" if raw_rules else "fallback_sample"
-        if not raw_rules:
+        rules_available = True
+        status = "success"
+    elif is_win:
+        raw_rules = query_windows_firewall_rules()
+        if raw_rules:
+            rule_source = "live_netsh"
+            rules_available = True
+            status = "success"
+        elif include_sample_fallback:
             raw_rules = list(_FALLBACK_RULES)
+            rule_source = "sample_fallback"
+            rules_available = False
+            is_sample_data = True
+            status = "sample_data"
+            reason = "Demo sample firewall rules were explicitly requested; netsh returned no active rules."
+        else:
+            raw_rules = []
+            rule_source = "unavailable"
+            rules_available = False
+            status = "unavailable"
+            reason = "Windows Firewall netsh rules could not be read on this host."
+    elif include_sample_fallback:
+        raw_rules = list(_FALLBACK_RULES)
+        rule_source = "sample_fallback"
+        rules_available = False
+        is_sample_data = True
+        status = "sample_data"
+        reason = (
+            f"Demo sample firewall rules were explicitly requested; netsh is Windows-only and cannot run on {system_name}."
+        )
+    else:
+        raw_rules = []
+        rule_source = "unavailable"
+        rules_available = False
+        status = "unsupported_platform"
+        reason = (
+            f"Windows Firewall (netsh advfirewall) enumeration is Windows-only; no rules can be read on {system_name}."
+        )
 
     permissive_rules: List[Dict[str, Any]] = []
     severity_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0}
@@ -159,9 +219,9 @@ def execute_firewall_rule_auditor(
         if filter_direction == "outbound" and "out" not in direction:
             continue
 
-        action = r.get("Action", "").lower()
-        enabled = r.get("Enabled", "").lower()
-        if action != "allow" or enabled != "yes":
+        action = r.get("Action", "").strip().lower()
+        enabled = r.get("Enabled", "").strip().lower()
+        if action != "allow" or enabled not in {"yes", "true", "1"}:
             continue
 
         classified = _classify_rule(r, flag_any_port=flag_any_port)
@@ -180,7 +240,9 @@ def execute_firewall_rule_auditor(
             "flags": reasons,
         })
 
-    if severity_counts["CRITICAL"] > 0:
+    if not rules_available and not is_sample_data:
+        highest_severity = "UNKNOWN"
+    elif severity_counts["CRITICAL"] > 0:
         highest_severity = "CRITICAL"
     elif severity_counts["HIGH"] > 0:
         highest_severity = "HIGH"
@@ -190,9 +252,12 @@ def execute_firewall_rule_auditor(
         highest_severity = "NONE"
 
     return {
-        "status": "success",
-        "platform": platform.system(),
+        "status": status,
+        "platform": system_name,
         "rule_source": rule_source,
+        "rules_available": rules_available,
+        "is_sample_data": is_sample_data,
+        "reason": reason,
         "highest_severity": highest_severity,
         "summary_by_severity": severity_counts,
         "total_rules_audited": len(raw_rules),
@@ -231,6 +296,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             filter_direction=args.direction,
             flag_any_port=args.flag_any_port,
         )
+        if result["status"] != "success" and not result.get("is_sample_data"):
+            sys.stderr.write(f"Firewall auditor: {result['status'].upper()} - {result.get('reason')}\n")
+            sys.stderr.write("No firewall rules were audited.\n")
+            return 2
         print(
             f"Total Rules Audited: {result['total_rules_audited']} "
             f"(Source: {result['rule_source']}, Highest: {result['highest_severity']})"
@@ -245,7 +314,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"      [ALERT] {flag}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Firewall auditor error: {exc}\n")
+        sys.stderr.write(f"Firewall auditor error: {sanitize_ioc_text(str(exc))}\n")
         return 1
 
 

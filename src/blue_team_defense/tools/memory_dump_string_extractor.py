@@ -10,26 +10,39 @@ import re
 import sys
 from typing import Any, Dict, List, Optional
 
-from blue_team_defense.tools._privacy import is_valid_ipv4, redact_public_ips, sanitize_ioc_text
+from blue_team_defense.tools._privacy import (
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    is_valid_ipv4,
+    read_safe_bytes_file,
+    redact_public_ips,
+    sanitize_ioc_text,
+)
 
 ASCII_REGEX = re.compile(rb"[\x20-\x7E]{4,}")
 UNICODE_REGEX = re.compile(rb"(?:[\x20-\x7E]\x00){4,}")
 _PS_ENC_RE = re.compile(
-    r"(?i)(?:^|\s)-(?:e|en|enc|enco|encodedcommand)\s+[\"']?([A-Za-z0-9+/]{8,}={0,2})[\"']?"
+    r"(?i)(?:^|[\s\"'])-(?:e|ec|en|enc|enco|encodedcommand)[\s=:]+[\"']?([A-Za-z0-9+/]{8,}={0,2})[\"']?"
 )
-_CARET_ESCAPE_RE = re.compile(r"\^([A-Za-z0-9_.:/\\-])")
+_CARET_ESCAPE_RE = re.compile(r"\^([A-Za-z0-9_.:/\\=-])")
+_EMPTY_QUOTE_EVASION_RE = re.compile(r"(?<=[A-Za-z0-9-])(?:''|\"\")(?=[A-Za-z0-9-])")
 _EMBEDDED_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
-_EMBEDDED_IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+_EMBEDDED_IPV4_RE = re.compile(r"(?<!\d)(?<!\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)")
 _THREAT_STRING_RE = re.compile(
     r"(?i)\b(?:lsass(?:\.exe)?|procdump(?:\.exe)?|comsvcs\.dll|minidump|sekurlsa|mimikatz|"
     r"vssadmin(?:\.exe)?|ntdsutil(?:\.exe)?|wevtutil(?:\.exe)?|clear-eventlog|"
     r"commandlineeventconsumer|filtertoconsumerbinding|amsiscanbuffer|etweventwrite|"
+    r"set-mppreference|add-mppreference|disablerealtimemonitoring|disableioavprotection|"
+    r"disablearchivescanning|wbadmin(?:\.exe)?|bcdedit(?:\.exe)?|"
     r"downloadstring|invoke-expression|\biex\s*\()"
 )
 
 
 def _decode_single_ps_stage(text: str) -> Optional[str]:
     cleaned = _CARET_ESCAPE_RE.sub(r"\1", text or "")
+    cleaned = re.sub(r"`(.)", r"\1", cleaned)
+    cleaned = _EMPTY_QUOTE_EVASION_RE.sub("", cleaned)
     m = _PS_ENC_RE.search(cleaned)
     if not m:
         return None
@@ -96,14 +109,32 @@ def execute_memory_dump_string_extractor(
     max_results: int = 200,
 ) -> Dict[str, Any]:
     """Scan memory dump or binary image, extracting strings and categorizing IoC indicators."""
-    if not os.path.isfile(file_path):
+    if isinstance(min_length, bool) or not isinstance(min_length, int) or min_length < 1:
+        return {"status": "error", "message": "min_length must be an integer >= 1."}
+    if isinstance(max_results, bool) or not isinstance(max_results, int) or max_results < 1:
+        return {"status": "error", "message": "max_results must be an integer >= 1."}
+    if has_control_chars(file_path):
+        return {
+            "status": "error",
+            "message": "Target binary path must be a clean string without control characters.",
+        }
+    if is_symlink_or_reparse(file_path) or has_symlink_or_reparse_ancestor(file_path):
+        return {
+            "status": "error",
+            "message": sanitize_ioc_text(f"Refusing symlink/reparse binary path: {file_path}"),
+        }
+    try:
+        data = read_safe_bytes_file(file_path, max_bytes=2097152, truncate_at_limit=True)  # Read up to 2MB
+    except FileNotFoundError:
         return {
             "status": "error",
             "message": sanitize_ioc_text(f"Target binary file not found: {file_path}"),
         }
-
-    with open(file_path, "rb") as f:
-        data = f.read(2097152)  # Read up to 2MB
+    except (OSError, ValueError) as exc:
+        return {
+            "status": "error",
+            "message": sanitize_ioc_text(str(exc)),
+        }
 
     raw_strings = extract_raw_strings(data, min_length=min_length)
 
@@ -198,7 +229,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"IoC Indicators: URLs={len(result['indicators']['urls_found'])}, IPs={len(result['indicators']['ips_found'])}, Binaries={len(result['indicators']['binaries_referenced'])}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"String extractor error: {exc}\n")
+        sys.stderr.write(f"String extractor error: {sanitize_ioc_text(str(exc))}\n")
         return 1
 
 

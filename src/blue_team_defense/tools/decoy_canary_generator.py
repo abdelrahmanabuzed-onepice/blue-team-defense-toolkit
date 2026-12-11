@@ -7,6 +7,13 @@ import secrets
 import sys
 from typing import Any, Dict, List, Optional
 
+from blue_team_defense.tools._privacy import (
+    atomic_write_bytes,
+    has_control_chars,
+    is_symlink_or_reparse,
+    sanitize_ioc_text,
+)
+
 
 def generate_canary_content(file_type: str, canary_token: str) -> bytes:
     """Generate mock deceptive document containing canary callback identifier."""
@@ -57,6 +64,12 @@ def execute_decoy_canary_generator(
     canary_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generate honeyfile canary tripwire with embedded beacon tracking marker."""
+    if canary_token is not None:
+        if has_control_chars(canary_token) or any(ch in canary_token for ch in ("(", ")", "\\", "/", "\r", "\n")):
+            raise ValueError("Canary token must not contain control characters, slashes, or PDF delimiters.")
+    if output_path is not None and has_control_chars(output_path):
+        raise ValueError("Canary output path must be a clean string without control characters.")
+
     token = canary_token or f"CANARY-{secrets.token_hex(8).upper()}"
     clean_type = file_type.lower()
     if clean_type not in ("pdf", "json", "txt"):
@@ -69,16 +82,15 @@ def execute_decoy_canary_generator(
         dest_file = f"confidential_audit_decoy.{clean_type}"
 
     abs_dest = os.path.abspath(dest_file)
-    os.makedirs(os.path.dirname(abs_dest), exist_ok=True)
-
-    with open(abs_dest, "wb") as f:
-        f.write(payload_bytes)
+    if is_symlink_or_reparse(abs_dest):
+        raise ValueError(sanitize_ioc_text(f"Refusing symlink/reparse canary destination: {abs_dest}"))
+    atomic_write_bytes(abs_dest, payload_bytes)
 
     return {
         "status": "success",
         "file_type": clean_type,
         "canary_token": token,
-        "output_path": abs_dest,
+        "output_path": sanitize_ioc_text(abs_dest),
         "file_size_bytes": len(payload_bytes),
         "tracking_url": f"https://canary.internal.corp/audit?token={token}",
     }
@@ -116,7 +128,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Tracking Token: {result['canary_token']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Canary generator error: {exc}\n")
+        sys.stderr.write(f"Canary generator error: {sanitize_ioc_text(str(exc))}\n")
         return 1
 
 

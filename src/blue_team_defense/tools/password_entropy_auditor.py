@@ -8,6 +8,8 @@ import string
 import sys
 from typing import Any, Dict, List, Optional
 
+from blue_team_defense.tools._privacy import sanitize_ioc_text
+
 COMMON_PASSWORD_DICTIONARY = {
     "password", "123456", "12345678", "qwerty", "admin", "welcome",
     "login", "password123", "letmein", "football", "iloveyou", "master",
@@ -44,8 +46,8 @@ def calculate_password_bits_entropy(pwd: str) -> float:
 
 def generate_secure_password(length: int = 16) -> str:
     """Generate cryptographically secure high-entropy random password."""
-    if length < 4:
-        raise ValueError("Password length must be at least 4.")
+    if isinstance(length, bool) or not isinstance(length, int) or length < 4 or length > 1024:
+        raise ValueError("Password length must be an integer between 4 and 1024.")
     alphabet = string.ascii_letters + string.digits + "!@#$%^&*()-_=+"
     while True:
         pwd = "".join(secrets.choice(alphabet) for _ in range(length))
@@ -62,6 +64,10 @@ def execute_password_entropy_auditor(
     dictionary_check: bool = True,
 ) -> Dict[str, Any]:
     """Audit password security strength, compute bit entropy, and detect dictionary terms."""
+    if isinstance(generate_length, bool) or not isinstance(generate_length, int) or generate_length < 0 or generate_length > 1024:
+        raise ValueError("generate_length must be an integer between 0 and 1024.")
+    if password is not None and not isinstance(password, str):
+        raise ValueError("password must be a string.")
     generated = None
     if generate_length > 0:
         generated = generate_secure_password(generate_length)
@@ -133,7 +139,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("  [WARNING] Contains common dictionary patterns")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Password auditor error: {exc}\n")
+        sys.stderr.write(f"Password auditor error: {sanitize_ioc_text(str(exc))}\n")
         return 1
 
 

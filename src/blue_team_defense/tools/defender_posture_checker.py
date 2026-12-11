@@ -9,6 +9,8 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional
 
+from blue_team_defense.tools._privacy import sanitize_ioc_text
+
 
 def query_windows_defender() -> Dict[str, Any]:
     """Query Windows Defender operational status using PowerShell Get-MpComputerStatus."""
@@ -16,30 +18,56 @@ def query_windows_defender() -> Dict[str, Any]:
         "powershell",
         "-NoProfile",
         "-Command",
-        "Get-MpComputerStatus | Select-Object -Property RealTimeProtectionEnabled, AntivirusEnabled, AntispywareEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled, IsTamperProtected | ConvertTo-Json",
+        "Get-MpComputerStatus | Select-Object -Property RealTimeProtectionEnabled, AntivirusEnabled, AntispywareEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled, IsTamperProtected, AntivirusSignatureAge | ConvertTo-Json",
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
         if proc.returncode == 0 and proc.stdout.strip():
-            data = json.loads(proc.stdout)
-            rt_on = data.get("RealTimeProtectionEnabled") is True
-            tamper_val = data.get("IsTamperProtected")
-            return {
-                "realtime_protection": rt_on,
-                "antivirus_enabled": data.get("AntivirusEnabled") is True,
-                "behavior_monitor": data.get("BehaviorMonitorEnabled") is True,
-                "ioav_protection": data.get("IoavProtectionEnabled") is True,
-                "tamper_protection": tamper_val is True if tamper_val is not None else None,
-                "status": "active" if rt_on else "degraded",
-            }
+            data = json.loads(proc.stdout.lstrip("\ufeff"))
+            if isinstance(data, list) and data:
+                data = data[0]
+            if not isinstance(data, dict):
+                data = {}
+            core_keys = ("RealTimeProtectionEnabled", "AntivirusEnabled", "BehaviorMonitorEnabled", "IoavProtectionEnabled")
+            if all(data.get(k) is None for k in core_keys):
+                data = {}
+            else:
+                rt_on = data.get("RealTimeProtectionEnabled") is True
+                tamper_val = data.get("IsTamperProtected")
+                antispy_val = data.get("AntispywareEnabled")
+                degraded = (
+                    not rt_on
+                    or data.get("AntivirusEnabled") is False
+                    or data.get("BehaviorMonitorEnabled") is False
+                    or data.get("IoavProtectionEnabled") is False
+                    or tamper_val is False
+                )
+                sig_age_raw = data.get("AntivirusSignatureAge")
+                sig_age = (
+                    int(sig_age_raw)
+                    if isinstance(sig_age_raw, (int, float)) and not isinstance(sig_age_raw, bool)
+                    else None
+                )
+                return {
+                    "realtime_protection": rt_on,
+                    "antivirus_enabled": data.get("AntivirusEnabled") is True,
+                    "antispyware_enabled": antispy_val is True if antispy_val is not None else None,
+                    "behavior_monitor": data.get("BehaviorMonitorEnabled") is True,
+                    "ioav_protection": data.get("IoavProtectionEnabled") is True,
+                    "tamper_protection": tamper_val is True if tamper_val is not None else None,
+                    "signature_age_days": sig_age,
+                    "status": "degraded" if degraded else "active",
+                }
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
 
     return {
         "realtime_protection": None,
         "antivirus_enabled": None,
+        "antispyware_enabled": None,
         "behavior_monitor": None,
         "ioav_protection": None,
+        "tamper_protection": None,
         "status": "unavailable",
     }
 
@@ -67,8 +95,9 @@ def query_windows_firewall() -> Dict[str, Any]:
 def evaluate_credential_guard_signals(
     lsa_run_as_ppl: Optional[int],
     wdigest_use_logon_credential: Optional[int],
+    credential_guard_running: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Assess read-only Windows LSASS PPL and WDigest credential-cache exposure signals."""
+    """Assess read-only Windows LSASS PPL, WDigest credential-cache, and VBS Credential Guard exposure signals."""
     ppl_hardened = lsa_run_as_ppl in (1, 2)
     wdigest_safe = wdigest_use_logon_credential != 1 if wdigest_use_logon_credential is not None else None
     advisories: List[str] = []
@@ -76,10 +105,12 @@ def evaluate_credential_guard_signals(
         advisories.append("LSA RunAsPPL is disabled; configure RunAsPPL=1 to guard LSASS against user-mode credential dumping.")
     if wdigest_use_logon_credential == 1:
         advisories.append("WDigest UseLogonCredential=1 retains cleartext credentials in LSASS memory; set UseLogonCredential=0.")
+    if credential_guard_running is False:
+        advisories.append("Windows Defender Credential Guard is not running; enable VBS/Credential Guard on supported hardware.")
 
-    if lsa_run_as_ppl is None and wdigest_use_logon_credential is None:
+    if lsa_run_as_ppl is None and wdigest_use_logon_credential is None and credential_guard_running is None:
         status = "unavailable"
-    elif ppl_hardened and wdigest_safe is not False:
+    elif ppl_hardened and wdigest_safe is not False and credential_guard_running is not False:
         status = "hardened"
     else:
         status = "advisory"
@@ -89,6 +120,7 @@ def evaluate_credential_guard_signals(
         "lsa_ppl_enabled": ppl_hardened if lsa_run_as_ppl is not None else None,
         "wdigest_use_logon_credential": wdigest_use_logon_credential,
         "wdigest_cleartext_disabled": wdigest_safe,
+        "credential_guard_running": credential_guard_running,
         "advisories": advisories,
         "status": status,
     }
@@ -109,7 +141,11 @@ def query_windows_credential_hardening() -> Dict[str, Any]:
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
         if proc.returncode == 0 and proc.stdout.strip():
-            data = json.loads(proc.stdout)
+            data = json.loads(proc.stdout.lstrip("\ufeff"))
+            if isinstance(data, list) and data:
+                data = data[0]
+            if not isinstance(data, dict):
+                data = {}
             raw_ppl = data.get("RunAsPPL")
             raw_wd = data.get("UseLogonCredential")
             ppl = int(raw_ppl) if isinstance(raw_ppl, (int, float)) and not isinstance(raw_ppl, bool) else None
@@ -134,7 +170,10 @@ def execute_defender_posture_checker(
         else evaluate_credential_guard_signals(None, None)
     )
 
-    antivirus_healthy = defender_data.get("realtime_protection") is True
+    antivirus_healthy = (
+        defender_data.get("realtime_protection") is True
+        and defender_data.get("status") == "active"
+    )
     firewall_healthy = firewall_data.get("firewall_active") is True
     posture_score = (50 if antivirus_healthy else 0) + (50 if firewall_healthy else 0)
     both_unavailable = (
@@ -147,14 +186,34 @@ def execute_defender_posture_checker(
         else ("SECURE" if posture_score == 100 else ("MODERATE" if posture_score >= 50 else "AT_RISK"))
     )
 
+    alerts: List[str] = []
+    if defender_data.get("tamper_protection") is False:
+        alerts.append("Defender Tamper Protection is disabled (IsTamperProtected=False).")
+    if defender_data.get("behavior_monitor") is False:
+        alerts.append("Defender Behavior Monitoring is disabled.")
+    if defender_data.get("ioav_protection") is False:
+        alerts.append("Defender IOAV download/attachment scanning is disabled.")
+    sig_age = defender_data.get("signature_age_days")
+    if isinstance(sig_age, int) and sig_age > 7:
+        alerts.append(f"Defender AV signatures are stale ({sig_age} days old; update threat definitions).")
+    alerts.extend(str(item) for item in (credential_hardening.get("advisories") or []))
+
+    posture_status = (
+        "unsupported_platform"
+        if not is_win
+        else ("unavailable" if both_unavailable else "success")
+    )
+
     return {
-        "status": "success",
+        "status": posture_status,
+        "telemetry_available": not both_unavailable,
         "platform": platform.system(),
         "overall_posture_score": posture_score,
         "posture_grade": grade,
         "defender": defender_data,
         "firewall": firewall_data,
         "credential_hardening": credential_hardening,
+        "alerts": alerts,
     }
 
 
@@ -187,12 +246,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             check_firewall=args.check_firewall,
             check_antivirus=args.check_antivirus,
         )
+        if result["status"] != "success":
+            sys.stderr.write(
+                f"Defender posture checker: {result['status'].upper()} "
+                f"(Grade: {result['posture_grade']})\n"
+            )
+            return 2
         print(f"Endpoint Defensive Posture Score: {result['overall_posture_score']}/100 [{result['posture_grade']}]")
         print(f"Windows Defender Real-time Protection: {result['defender'].get('realtime_protection')}")
         print(f"Host Firewall Active: {result['firewall'].get('firewall_active')}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Posture checker error: {exc}\n")
+        sys.stderr.write(f"Posture checker error: {sanitize_ioc_text(str(exc))}\n")
         return 1
 
 

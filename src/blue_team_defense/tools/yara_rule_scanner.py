@@ -8,14 +8,26 @@ import re
 import sys
 from typing import Any, Dict, List, Optional
 
-from blue_team_defense.tools._privacy import sanitize_ioc_text
+from blue_team_defense.tools._privacy import (
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    read_safe_bytes_file,
+    sanitize_ioc_text,
+)
 
 DEFAULT_SIGNATURES = [
     {
         "id": "SUSP_DEFENDER_SHADOW_TAMPER",
         "name": "Defender or Shadow-Copy Tampering Command",
         "type": "regex",
-        "pattern": r"(?i)\b(?:Set-MpPreference\s+.*-Disable(?:Realtime|Behavior|IOAV)Monitoring|vssadmin(?:\.exe)?\s+delete\s+shadows|wbadmin(?:\.exe)?\s+delete\s+catalog|bcdedit(?:\.exe)?\s+.*recoveryenabled\s+no)",
+        "pattern": (
+            r"(?i)\b(?:Set-MpPreference\s+[^\r\n]*-Disable(?:RealtimeMonitoring|BehaviorMonitoring|IOAVMonitoring|IOAVProtection|ArchiveScanning|ScriptScanning|IntrusionPreventionSystem|EmailScanning)"
+            r"|Add-MpPreference\s+[^\r\n]*-Exclusion(?:Path|Extension|Process)"
+            r"|reg(?:\.exe)?\s+add\s+[^\r\n]*\\Windows\s+Defender[^\r\n]*(?:DisableRealtimeMonitoring|DisableAntiSpyware|DisableBehaviorMonitoring|DisableIOAVProtection)"
+            r"|Set-ItemProperty[^\r\n]*\\Windows\s+Defender[^\r\n]*Disable(?:RealtimeMonitoring|AntiSpyware)"
+            r"|vssadmin(?:\.exe)?\s+delete\s+shadows|wbadmin(?:\.exe)?\s+delete\s+catalog|bcdedit(?:\.exe)?\s+[^\r\n]*recoveryenabled\s+no)"
+        ),
         "severity": "CRITICAL",
     },
     {
@@ -40,7 +52,7 @@ DEFAULT_SIGNATURES = [
             r"\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
             r"|gsk_[A-Za-z0-9_-]{12,}|pplx-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}"
             r"|csk-[A-Za-z0-9_-]{12,}|hf_[A-Za-z0-9_-]{12,}|AQ\.[A-Za-z0-9_-]{12,}"
-            r"|SG\.[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]{12,})?"
+            r"|SG\.(?:[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})"
             r"|github_pat_[A-Za-z0-9_]{12,}|gh[pousr]_[A-Za-z0-9_-]{12,}"
             r"|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16})\b"
         ),
@@ -75,6 +87,13 @@ DEFAULT_SIGNATURES = [
         "severity": "HIGH",
     },
     {
+        "id": "SUSP_LOLBIN_URI_OR_REVSHELL",
+        "name": "Windows MSDT/AppInstaller URI Abuse or Reverse Shell Command",
+        "type": "regex",
+        "pattern": r"(?i)(?:\b(?:ms-msdt|ms-appinstaller|search-ms):|\b(?:nc|ncat|socat)(?:\.exe)?\b[^\r\n]*(?:\s-[el]|\bEXEC:))",
+        "severity": "HIGH",
+    },
+    {
         "id": "MAGIC_WINDOWS_PE",
         "name": "Windows Portable Executable MZ Signature",
         "type": "bytes",
@@ -99,9 +118,10 @@ def _get_compiled_regex(pattern_text: str) -> Optional[re.Pattern[str]]:
 def scan_file_for_signatures(file_path: str, signatures: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Scan a single binary or text file for regex and byte patterns."""
     hits: List[Dict[str, Any]] = []
+    if is_symlink_or_reparse(file_path) or has_symlink_or_reparse_ancestor(file_path):
+        return hits
     try:
-        with open(file_path, "rb") as f:
-            raw_bytes = f.read(1048576)  # Read up to 1MB per file
+        raw_bytes = read_safe_bytes_file(file_path, max_bytes=1048576, truncate_at_limit=True)  # Read up to 1MB per file
         text_content: Optional[str] = None
 
         for sig in signatures:
@@ -119,10 +139,17 @@ def scan_file_for_signatures(file_path: str, signatures: List[Dict[str, Any]]) -
             else:
                 if text_content is None:
                     text_content = raw_bytes.decode("latin-1", errors="replace")
+                    if "^" in text_content or "`" in text_content or '""' in text_content or "''" in text_content:
+                        deobf_text = re.sub(r"[\^`]([A-Za-z0-9:/._\\-])", r"\1", text_content)
+                        deobf_text = re.sub(r"(?<=[A-Za-z0-9-])(?:''|\"\")(?=[A-Za-z0-9-])", "", deobf_text)
+                    else:
+                        deobf_text = None
                 compiled = _get_compiled_regex(str(sig["pattern"]))
                 if compiled is None:
                     continue
                 match = compiled.search(text_content)
+                if match is None and deobf_text:
+                    match = compiled.search(deobf_text)
                 if match:
                     hits.append({
                         "signature_id": sig["id"],
@@ -131,20 +158,14 @@ def scan_file_for_signatures(file_path: str, signatures: List[Dict[str, Any]]) -
                         "match_offset": match.start(),
                         "snippet": sanitize_ioc_text(match.group(0))[:60],
                     })
-    except (OSError, PermissionError):
+    except (OSError, PermissionError, ValueError):
         pass
 
     return hits
 
 
 def _is_reparse_or_symlink(path: str) -> bool:
-    if os.path.islink(path):
-        return True
-    try:
-        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
-        return bool(attrs & 0x400)
-    except OSError:
-        return False
+    return is_symlink_or_reparse(path)
 
 
 def execute_yara_rule_scanner(
@@ -154,10 +175,16 @@ def execute_yara_rule_scanner(
     include_info: bool = True,
 ) -> Dict[str, Any]:
     """Scan directory tree against YARA-style byte and regex threat signatures safely."""
+    if has_control_chars(target_dir):
+        raise ValueError("Scan directory must be a clean string without control characters.")
+    abs_root = os.path.abspath(target_dir)
+    if _is_reparse_or_symlink(abs_root) or has_symlink_or_reparse_ancestor(abs_root):
+        raise ValueError(sanitize_ioc_text(f"Refusing symlink/reparse scan root: {abs_root}"))
+    if not os.path.isdir(abs_root):
+        raise FileNotFoundError(sanitize_ioc_text(f"Scan directory not found: {abs_root}"))
     base_rules = signatures or DEFAULT_SIGNATURES
     rules = base_rules if include_info else [r for r in base_rules if r.get("severity") != "INFO"]
-    max_depth = max(0, int(max_depth))
-    abs_root = os.path.abspath(target_dir)
+    max_depth = 0 if isinstance(max_depth, bool) else max(0, int(max_depth))
 
     total_scanned_files = 0
     matched_files: List[Dict[str, Any]] = []
@@ -165,7 +192,7 @@ def execute_yara_rule_scanner(
     root_depth = abs_root.rstrip(os.path.sep).count(os.path.sep)
 
     for root, dirs, files in os.walk(abs_root, followlinks=False):
-        curr_depth = root.count(os.path.sep) - root_depth
+        curr_depth = root.rstrip(os.path.sep).count(os.path.sep) - root_depth
         if curr_depth >= max_depth:
             dirs[:] = []
         else:

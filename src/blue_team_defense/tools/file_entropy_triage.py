@@ -9,23 +9,33 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-from blue_team_defense.tools._privacy import sanitize_ioc_text
+from blue_team_defense.tools._privacy import (
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    sanitize_ioc_text,
+    verify_open_regular_handle,
+    verify_regular_file_lstat,
+)
+
+_MAX_TRIAGE_BYTES = 128 * 1024 * 1024
+
+
+def _shannon_from_counts(counts: collections.Counter[int], length: int) -> float:
+    if length <= 0:
+        return 0.0
+    entropy = 0.0
+    for count in counts.values():
+        p_x = count / length
+        entropy -= p_x * math.log2(p_x)
+    return round(entropy, 4)
 
 
 def calculate_shannon_entropy(data: bytes) -> float:
     """Compute Shannon entropy in bits per byte (0.0 to 8.0)."""
     if not data:
         return 0.0
-
-    entropy = 0.0
-    length = len(data)
-    counts = collections.Counter(data)
-
-    for count in counts.values():
-        p_x = count / length
-        entropy -= p_x * math.log2(p_x)
-
-    return round(entropy, 4)
+    return _shannon_from_counts(collections.Counter(data), len(data))
 
 
 def execute_file_entropy_triage(
@@ -34,35 +44,98 @@ def execute_file_entropy_triage(
     threshold: float = 7.2,
 ) -> Dict[str, Any]:
     """Analyze file entropy in sequential chunks to detect packing or encryption."""
-    if chunk_size <= 0:
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
         return {
             "status": "error",
             "message": f"Invalid chunk_size ({chunk_size}): must be a positive integer.",
         }
-    if not os.path.isfile(file_path):
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(float(threshold))
+        or threshold < 0.0
+        or threshold > 8.0
+    ):
+        return {
+            "status": "error",
+            "message": f"Invalid threshold ({threshold}): must be a finite number between 0.0 and 8.0.",
+        }
+    if has_control_chars(file_path):
+        return {
+            "status": "error",
+            "message": "Target file path must be a clean string without control characters.",
+        }
+    if is_symlink_or_reparse(file_path) or has_symlink_or_reparse_ancestor(file_path):
+        return {
+            "status": "error",
+            "message": sanitize_ioc_text(f"Refusing symlink/reparse target file: {file_path}"),
+        }
+    try:
+        pre_stat = verify_regular_file_lstat(file_path)
+    except FileNotFoundError:
         return {
             "status": "error",
             "message": sanitize_ioc_text(f"Target file not found: {file_path}"),
         }
+    except (OSError, ValueError) as exc:
+        return {
+            "status": "error",
+            "message": sanitize_ioc_text(str(exc)),
+        }
+    file_size = getattr(pre_stat, "st_size", 0)
+    if file_size > _MAX_TRIAGE_BYTES:
+        return {
+            "status": "error",
+            "message": sanitize_ioc_text(
+                f"Target file exceeds maximum triage size ({_MAX_TRIAGE_BYTES} bytes): {file_path}"
+            ),
+        }
 
-    file_size = os.path.getsize(file_path)
     chunk_entropies: List[Dict[str, Any]] = []
-    total_data = bytearray()
+    total_counts: collections.Counter[int] = collections.Counter()
+    total_bytes_read = 0
 
-    with open(file_path, "rb") as f:
-        offset = 0
-        while chunk := f.read(chunk_size):
-            ent = calculate_shannon_entropy(chunk)
-            chunk_entropies.append({
-                "offset": offset,
-                "length": len(chunk),
-                "entropy": ent,
-                "exceeds_threshold": ent >= threshold,
-            })
-            total_data.extend(chunk)
-            offset += len(chunk)
+    try:
+        with open(file_path, "rb") as f:
+            fst = verify_open_regular_handle(file_path, f, pre_stat)
+            if fst is not None and getattr(fst, "st_size", 0) > _MAX_TRIAGE_BYTES:
+                return {
+                    "status": "error",
+                    "message": sanitize_ioc_text(
+                        f"Target file exceeds maximum triage size ({_MAX_TRIAGE_BYTES} bytes): {file_path}"
+                    ),
+                }
+            offset = 0
+            while total_bytes_read <= _MAX_TRIAGE_BYTES:
+                step = min(chunk_size, _MAX_TRIAGE_BYTES + 1 - total_bytes_read)
+                chunk = f.read(step)
+                if not chunk:
+                    break
+                chunk_len = len(chunk)
+                if total_bytes_read + chunk_len > _MAX_TRIAGE_BYTES:
+                    return {
+                        "status": "error",
+                        "message": sanitize_ioc_text(
+                            f"Target file exceeds maximum triage size ({_MAX_TRIAGE_BYTES} bytes): {file_path}"
+                        ),
+                    }
+                ent = calculate_shannon_entropy(chunk)
+                chunk_entropies.append({
+                    "offset": offset,
+                    "length": chunk_len,
+                    "entropy": ent,
+                    "exceeds_threshold": ent >= threshold,
+                })
+                total_counts.update(chunk)
+                total_bytes_read += chunk_len
+                offset += chunk_len
+    except (OSError, ValueError) as exc:
+        return {
+            "status": "error",
+            "message": sanitize_ioc_text(str(exc)),
+        }
 
-    overall_entropy = calculate_shannon_entropy(bytes(total_data))
+    overall_entropy = _shannon_from_counts(total_counts, total_bytes_read)
     high_entropy_chunks = sum(1 for c in chunk_entropies if c["exceeds_threshold"])
     high_entropy_ratio = round(high_entropy_chunks / len(chunk_entropies), 2) if chunk_entropies else 0.0
 

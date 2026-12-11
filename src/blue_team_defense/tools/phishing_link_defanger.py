@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import logging
 import re
+import socket
 import sys
 import urllib.parse
 from typing import Any, Dict, List, Optional
@@ -16,6 +17,7 @@ from blue_team_defense.tools._privacy import (
     is_valid_ipv4,
     redact_public_ips,
     sanitize_ioc_text,
+    scrub_url_credentials,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,15 +74,30 @@ _REDIRECT_PARAM_KEYS = {
     "redirect",
     "redirect_url",
     "next",
+    "next_url",
     "url",
     "return",
     "returnurl",
+    "redir",
+    "goto",
     "continue",
     "dest",
+    "destination",
+    "forward",
     "target",
 }
 
-_DANGEROUS_SCHEMES = {"javascript", "data", "vbscript", "ms-msdt", "ms-appinstaller", "search-ms"}
+_DANGEROUS_SCHEMES = {
+    "javascript",
+    "data",
+    "vbscript",
+    "ms-msdt",
+    "ms-appinstaller",
+    "ms-cxh",
+    "ms-cxh-full",
+    "ms-officecmd",
+    "search-ms",
+}
 
 _DEFANG_SCHEMES = {
     "https": "hxxps",
@@ -101,6 +118,43 @@ _SUSPICIOUS_HOST_KEYWORDS = (
     "wallet",
     "mfa",
 )
+_CLOUD_IMDS_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "metadata.tencentyun.com",
+    "instance-data",
+    "metadata",
+})
+_CLOUD_IMDS_IPS = frozenset({
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "168.63.129.16",
+    "192.0.0.192",
+    "fd00:ec2::254",
+})
+
+
+def _is_cloud_imds_target(host: str) -> bool:
+    clean = host.strip("[]").rstrip(".").split("%", 1)[0].lower()
+    if not clean:
+        return False
+    if clean in _CLOUD_IMDS_HOSTS or clean.endswith((".internal", ".local")):
+        return True
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        if any(ch.isspace() for ch in clean):
+            return False
+        try:
+            addr = ipaddress.IPv4Address(socket.inet_aton(clean))
+        except OSError:
+            return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return str(addr) in _CLOUD_IMDS_IPS or addr.is_link_local
 
 
 def _rebuild_sanitized_netloc(
@@ -144,13 +198,16 @@ def _rebuild_sanitized_netloc(
 
 
 def _strip_tracking_query(query: str, *, redact_ips: bool) -> str:
-    """Filter tracking query parameters while optionally redacting public IPv4 literals."""
+    """Filter tracking query parameters while scrubbing secrets and optionally redacting public IPs."""
     if not query:
         return query
     query_dict = urllib.parse.parse_qsl(query, keep_blank_values=True)
     filtered = [(k, v) for k, v in query_dict if k.lower() not in _TRACKING_KEYS]
     cleaned = urllib.parse.urlencode(filtered)
-    return redact_public_ips(cleaned) if (redact_ips and cleaned) else cleaned
+    if not cleaned:
+        return cleaned
+    cleaned = scrub_url_credentials(cleaned)
+    return redact_public_ips(cleaned) if redact_ips else cleaned
 
 
 def defang_url_string(
@@ -182,10 +239,10 @@ def defang_url_string(
     out_query = (
         _strip_tracking_query(parsed.query, redact_ips=redact_ips)
         if strip_tracking
-        else (redact_public_ips(parsed.query) if redact_ips else parsed.query)
+        else (sanitize_ioc_text(parsed.query, redact_ips=redact_ips) if parsed.query else parsed.query)
     )
-    out_path = redact_public_ips(parsed.path) if redact_ips else parsed.path
-    out_fragment = redact_public_ips(parsed.fragment) if redact_ips else parsed.fragment
+    out_path = sanitize_ioc_text(parsed.path, redact_ips=redact_ips) if parsed.path else parsed.path
+    out_fragment = sanitize_ioc_text(parsed.fragment, redact_ips=redact_ips) if parsed.fragment else parsed.fragment
 
     if out_scheme and (parsed.netloc or stripped.lower().startswith(f"{scheme_lower}://")):
         rebuilt = f"{out_scheme}://{out_netloc}{out_path}"
@@ -212,13 +269,15 @@ def strip_tracking_parameters(url_str: str, redact_ips: bool = True) -> str:
 
     new_query = _strip_tracking_query(parsed.query, redact_ips=redact_ips)
     safe_netloc = _rebuild_sanitized_netloc(parsed, defang_dots=False, redact_ips=redact_ips)
-    safe_path = redact_public_ips(parsed.path) if redact_ips else parsed.path
-    safe_fragment = redact_public_ips(parsed.fragment) if redact_ips else parsed.fragment
+    safe_path = sanitize_ioc_text(parsed.path, redact_ips=redact_ips) if parsed.path else parsed.path
+    safe_fragment = sanitize_ioc_text(parsed.fragment, redact_ips=redact_ips) if parsed.fragment else parsed.fragment
     return urllib.parse.urlunsplit((parsed.scheme, safe_netloc, safe_path, new_query, safe_fragment))
 
 
 def analyze_phishing_indicators(url_str: str) -> List[str]:
     """Inspect URL attributes for common and modern phishing signatures."""
+    if not isinstance(url_str, str):
+        raise ValueError("URL must be a string.")
     indicators: List[str] = []
     stripped = url_str.strip()
     url_lower = stripped.lower()
@@ -255,12 +314,21 @@ def analyze_phishing_indicators(url_str: str) -> List[str]:
     if is_raw_ip:
         indicators.append("Host is a raw numerical IP address rather than a domain name")
     else:
+        if host and not any(ch.isspace() for ch in host):
+            try:
+                socket.inet_aton(host)
+                indicators.append("Host uses obfuscated non-canonical IPv4 encoding (hex/dword/octal)")
+            except OSError:
+                pass
         if len(parts) > 4:
             indicators.append("Excessive subdomain depth (potential domain obfuscation)")
         if parts and parts[-1] in _HIGH_RISK_TLDS:
             indicators.append(f"Uses high-risk or frequently abused TLD (.{parts[-1]})")
         if host in _URL_SHORTENERS:
             indicators.append(f"Uses URL shortener ({host}) hiding final destination")
+
+    if _is_cloud_imds_target(host):
+        indicators.append("Targets restricted cloud instance metadata (IMDS) SSRF endpoint")
 
     if any(k in host for k in _SUSPICIOUS_HOST_KEYWORDS):
         indicators.append("Contains high-value security keywords in hostname")
@@ -269,7 +337,7 @@ def analyze_phishing_indicators(url_str: str) -> List[str]:
         for key, val in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
             val_low = val.strip().lower()
             if key.lower() in _REDIRECT_PARAM_KEYS and (
-                val_low.startswith(("http://", "https://", "//", "javascript:", "data:", "vbscript:"))
+                val_low.startswith(("http://", "https://", "//", "\\\\", "/\\", "\\/", "javascript:", "data:", "vbscript:"))
             ):
                 indicators.append(f"Contains open-redirect style target in '{key}' parameter")
                 break
@@ -280,7 +348,7 @@ def analyze_phishing_indicators(url_str: str) -> List[str]:
 def _extract_urls_from_text(text_content: str) -> List[str]:
     """Extract unique HTTP/FTP/dangerous-scheme URLs from raw text while stripping trailing punctuation."""
     pattern = re.compile(
-        r"(?:https?|ftp|javascript|data|vbscript|ms-msdt|ms-appinstaller|search-ms):[^\s<>\"']+",
+        r"(?:https?|ftp|javascript|data|vbscript|ms-msdt|ms-appinstaller|ms-cxh-full|ms-cxh|ms-officecmd|search-ms):[^\s<>\"']+",
         flags=re.IGNORECASE,
     )
     seen = set()
